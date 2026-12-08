@@ -372,6 +372,12 @@ class SessionCore:
         ``SessionContractError`` (424); unexpected errors propagate.
         """
         session = self.registry.get_session(session_id)
+        if self.registry.persistence is not None:
+            # Off the loop: the backend may wait for its writes here.
+            reason = await asyncio.to_thread(self.registry.persistence.before_collect, session_id, session)
+            if reason is not None:
+                metadata = self._session_metadata(session_id, session)
+                return _samples_response(encode_samples([], metadata, empty_reason=reason))
         async with session.lock:
             if session.closing:
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
@@ -441,6 +447,8 @@ class SessionCore:
             self.registry.remove_session(session_id)
         finally:
             session.lock.release()
+        if self.registry.persistence is not None:
+            self.registry.persistence.on_delete(session_id, session)
         await self._delete_store_refs(session.store_refs.kept_by_session(samples_received=samples_received))
         return Response(status_code=204)
 
@@ -571,6 +579,10 @@ class SessionCore:
                 response=response,
             )
             session.append_record(record)
+            persistence = self.registry.persistence
+            if persistence is not None and persistence.on_commit(session_id, session) is False:
+                # The backend says another process owns the session now; the next request for it is a 404 here.
+                self.registry.sessions.pop(session_id, None)
         # --- lock released ---
 
         return _chat_client_response(result, response, response_intent)

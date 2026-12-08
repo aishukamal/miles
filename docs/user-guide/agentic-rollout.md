@@ -236,6 +236,28 @@ so samples fit training memory. It does not stop the agent: a harness that reads
 can end the episode there, and one that does not runs on past it. The agentic generator
 logs a warning once when the limit is set.
 
+### Keep sessions across a server restart
+
+A session server holds its sessions in memory. When its process restarts, the
+agents that were talking to it get HTTP 404 on their next turn and their
+episodes are lost. `--session-persistence-path` (v1 only) names a factory,
+`fn(SessionServerConfig) -> backend`, of a backend that Miles tells about every
+change to a session and asks for a session the server does not hold:
+
+| Call | When |
+|---|---|
+| `on_create(session_id, session)` | A session was created. |
+| `on_commit(session_id, session)` | A turn was committed. Returning `False` makes this server forget the session. |
+| `before_collect(session_id, session)` | Before `/samples` is assembled, in a worker thread. A returned string answers with no samples and that `empty_reason`. |
+| `on_delete(session_id, session)` | The session was deleted. |
+| `restore(session_id)` | A request names a session this server does not hold. Return the rebuilt `LinearTrajectory`, or `None` for the usual 404. |
+
+Miles ships no backend and does not restart a session server itself; where the
+data lives and what brings the process back are the deployment's choice. All
+calls except `before_collect` run on the session server's event loop, so a
+backend should keep them short. The contract is
+`miles.rollout.session.persistence.SessionPersistence`.
+
 ### Pick your `--tito-model`
 
 There is no auto-detection. Pick the family matching your model. Each named

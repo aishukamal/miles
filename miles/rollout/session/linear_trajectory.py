@@ -491,8 +491,11 @@ class SessionRegistry:
         *,
         tito_tokenizer: TITOTokenizer,
         message_matcher: SessionMessageMatcher | None = None,
+        persistence: Any | None = None,
     ):
         self.sessions: dict[str, LinearTrajectory] = {}
+        # The --session-persistence-path backend (miles.rollout.session.persistence); None: memory only.
+        self.persistence = persistence
         self.tokenizer = tokenizer
         self.tito_tokenizer = tito_tokenizer
         self.comparator = tito_tokenizer.create_comparator()
@@ -520,10 +523,17 @@ class SessionRegistry:
             sampling_support_replay=sampling_support_replay,
             priority=priority,
         )
+        if self.persistence is not None:
+            self.persistence.on_create(session_id, self.sessions[session_id])
         return session_id
 
     def get_session(self, session_id: str) -> LinearTrajectory:
         session = self.sessions.get(session_id)
+        if session is None and self.persistence is not None:
+            # A session another process of this server held, for example before a restart.
+            session = self.persistence.restore(session_id)
+            if session is not None:
+                self.sessions[session_id] = session
         if session is None:
             raise SessionNotFoundError(f"session not found: session_id={session_id}")
         return session

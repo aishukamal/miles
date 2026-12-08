@@ -898,6 +898,7 @@ def test_retract_samples_preserve_decode_time_routing(version, monkeypatch):
             "moe_router_topk": 2,
             "session_sample_picker_path": "miles.rollout.session.v2.picker_hub.drop_same_prompt_retries",
             "session_sample_postprocessor_path": "miles.rollout.session.v2.postprocessor_hub.default_postprocess",
+            "session_persistence_path": None,
         }
     ) as env:
         env.backend.process_fn = lambda prompt: ProcessResult(text="one two three", finish_reason="stop")

@@ -99,6 +99,7 @@ def build_core(monkeypatch, tokenizer, *, v2: bool, finish_reasons: list[str]):
         session_sample_postprocessor_path=(
             "miles.rollout.session.v2.postprocessor_hub.default_postprocess" if v2 else None
         ),
+        session_persistence_path=None,
     )
     tito_tokenizer = get_tito_tokenizer(tokenizer, tokenizer_type="default", chat_template_kwargs={})
     backend = _Backend(tokenizer, finish_reasons)

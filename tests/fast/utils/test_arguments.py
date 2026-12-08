@@ -2840,6 +2840,17 @@ class TestTitoFixedTemplateConfiguration:
         ]
         assert len(target_records) == int(expect_warning)
 
+    @pytest.mark.parametrize("session_server", [[], ["--use-session-server", "v2"]], ids=["off", "v2"])
+    def test_session_persistence_requires_the_v1_session_server(self, session_server: list[str]):
+        args = self._parse([*session_server, "--session-persistence-path", "my_pkg.make_backend"])
+        with pytest.raises(ValueError, match="--session-persistence-path requires --use-session-server v1"):
+            miles_validate_args(args)
+
+    def test_session_persistence_is_accepted_with_the_v1_session_server(self):
+        args = self._parse(["--use-session-server", "--session-persistence-path", "my_pkg.make_backend"])
+        miles_validate_args(args)
+        assert args.session_persistence_path == "my_pkg.make_backend"
+
     def test_named_family_requires_session_server(self):
         args = self._parse(["--tito-model", "qwen3"])
         with pytest.raises(ValueError, match="--tito-model=qwen3 requires --use-session-server"):

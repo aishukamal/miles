@@ -103,6 +103,18 @@ class SessionConfig(BaseConfig):
             )
         ),
     ] = "strict"
+    session_persistence_path: A[
+        str | None,
+        Arg(
+            help=(
+                "v1 only. Import path of a factory fn(SessionServerConfig) -> backend that persists sessions "
+                "(see miles.rollout.session.persistence). The backend is told about every created, committed "
+                "and deleted session and rebuilds a session the server does not hold, so that a session server "
+                "that restarts continues its sessions. Its calls run on the session server's event loop. "
+                "Default: sessions live in memory only."
+            )
+        ),
+    ] = None
     session_sample_picker_path: A[
         str,
         Arg(

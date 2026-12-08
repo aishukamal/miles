@@ -41,6 +41,8 @@ class SessionServerConfig(FrozenStrictBaseModel):
     pause_generation_mode: str | None
     session_sample_picker_path: str | None
     session_sample_postprocessor_path: str | None
+    # Factory of the v1 session persistence backend; None keeps sessions in memory only.
+    session_persistence_path: str | None
     rollout_top_logprobs_num: int
     rollout_sampling_logprobs_mode: str
     rollout_temperature: float
@@ -83,6 +85,7 @@ def compute_session_server_config(
         pause_generation_mode=args.pause_generation_mode,
         session_sample_picker_path=args.session_sample_picker_path,
         session_sample_postprocessor_path=args.session_sample_postprocessor_path,
+        session_persistence_path=args.session_persistence_path,
         rollout_top_logprobs_num=args.rollout_top_logprobs_num,
         rollout_sampling_logprobs_mode=args.rollout_sampling_logprobs_mode,
         rollout_temperature=getattr(

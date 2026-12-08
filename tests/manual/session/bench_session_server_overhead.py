@@ -430,6 +430,7 @@ def _build_server_config(
         pause_generation_mode="retract",
         session_sample_picker_path=None,
         session_sample_postprocessor_path=None,
+        session_persistence_path=None,
         rollout_top_logprobs_num=0,
         rollout_sampling_logprobs_mode="selected",
         rollout_temperature=1.0,

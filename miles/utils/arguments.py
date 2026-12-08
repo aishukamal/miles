@@ -1349,6 +1349,12 @@ def miles_validate_args(args):
 
     validate_log_probs_backend_args(args)
 
+    if args.session_persistence_path is not None and args.use_session_server not in (True, "v1"):
+        raise ValueError(
+            "--session-persistence-path requires --use-session-server v1; "
+            "the v2 session server has no persistence hook."
+        )
+
     if not args.use_session_server and args.tito_model != TITOTokenizerType.DEFAULT.value:
         raise ValueError(
             f"--tito-model={args.tito_model} requires --use-session-server; "

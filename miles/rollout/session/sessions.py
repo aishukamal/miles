@@ -39,11 +39,15 @@ from miles.rollout.session.anthropic_adapter import (
 from miles.rollout.session.anthropic_adapter import (
     _validate_anthropic_content_block as _validate_anthropic_content_block,
 )
-from miles.rollout.session.anthropic_adapter import _validate_anthropic_features, anthropic_adapter_available
+from miles.rollout.session.anthropic_adapter import (
+    _validate_anthropic_features,
+    anthropic_adapter_available,
+)
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.core import JSON_MEDIA_TYPE, SessionCore, _render_json
 from miles.rollout.session.errors import SessionError
 from miles.rollout.session.linear_trajectory import SessionRegistry
+from miles.rollout.session.persistence import load_session_persistence
 from miles.rollout.session.types import CreateSessionRequest
 from miles.utils.chat_template_utils import get_tito_tokenizer
 from miles.utils.chat_template_utils.message_matcher_hub import (
@@ -102,7 +106,12 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
             output_store=output_store,
         )
     else:
-        registry = SessionRegistry(tokenizer, tito_tokenizer=tito_tokenizer, message_matcher=message_matcher)
+        registry = SessionRegistry(
+            tokenizer,
+            tito_tokenizer=tito_tokenizer,
+            message_matcher=message_matcher,
+            persistence=load_session_persistence(config),
+        )
         core = SessionCore(
             backend,
             registry,
