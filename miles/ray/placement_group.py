@@ -72,12 +72,20 @@ def sort_key(x):
     # Optional explicit host ordering (e.g. multi-host TPU slice topology order).
     topo_hosts = [h.strip() for h in os.environ.get("MILES_TPU_TRAINER_NODE_IPS", "").split(",") if h.strip()]
     if topo_hosts:
+        if node_identifier in topo_hosts:
+            return ([topo_hosts.index(node_identifier)], int(gpu_id))
         try:
-            resolved = node_identifier if node_identifier in topo_hosts else socket.gethostbyname(node_identifier)
-            if resolved in topo_hosts:
-                return ([topo_hosts.index(resolved)], int(gpu_id))
-        except OSError:
-            pass
+            resolved = socket.gethostbyname(node_identifier)
+        except OSError as err:
+            raise ValueError(
+                f"Node {node_identifier!r} is not in MILES_TPU_TRAINER_NODE_IPS={topo_hosts} "
+                f"and failed hostname resolution"
+            ) from err
+        if resolved in topo_hosts:
+            return ([topo_hosts.index(resolved)], int(gpu_id))
+        raise ValueError(
+            f"Node {node_identifier!r} (resolved={resolved!r}) is not in MILES_TPU_TRAINER_NODE_IPS={topo_hosts}"
+        )
     # Sort by node IP number and then by GPU ID
     try:
         # try to parse it as an IP address.

@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
-"""Multi-slice TPU v7x RL orchestrator using disaggregated tpu-sync over DCN.
+"""Multi-slice TPU v7x DAPO-Math-17k RL orchestrator using disaggregated tpu-sync over DCN.
 
 Launches independent physical TPU slices for the TorchTitan trainer (1..N hosts,
 e.g. 2x2x1 or 2x2x4) and SGLang-TorchTPU external rollout servers (1..M hosts,
 each running ``8 // tp_size`` engines such as 2x TP=4 or 4x TP=2/EP=2).
 
 Trainer Host 0 hosts a lightweight torch.distributed TCPStore (port 29580) to
-exchange host IPs and engine URLs across slices, brings up the multi-host Ray
-cluster for trainer hosts, and submits ``train.py`` (or ``train_async.py`` when
-``MILES_FULLY_ASYNC=1``) with ``--update-weight-transfer-mode tpu-sync`` and
-``--rollout-external-engine-addrs``.
+exchange host IPs, the SGLang admin API key, engine URLs, and shutdown signals
+across slices, brings up the multi-host Ray cluster for trainer hosts, and
+submits ``train.py`` (or ``train_async.py`` when ``MILES_FULLY_ASYNC=1``) on
+DAPO-Math-17k with ``--rm-type math``, AIME 2024 evaluation,
+``--update-weight-transfer-mode tpu-sync``, and ``--rollout-external-engine-addrs``.
 
 Usage (run identically on every trainer and rollout host, setting role/index):
   # Trainer host 0 (2x2x1):
   MILES_ROLE=trainer MILES_COORD_HOST=<host0> MILES_OUTPUT_DIR=/tmp/out \\
-      MILES_MODEL=4b MILES_TASK=dapo python3 scripts/tpu/run_multislice_tpu_sync.py
+      MILES_MODEL=4b python3 scripts/tpu/run_multislice_tpu_sync.py
 
   # Rollout host 0 (2x2x1):
   MILES_ROLE=rollout MILES_HOST_INDEX=0 MILES_COORD_HOST=<host0> \\
-      MILES_OUTPUT_DIR=/tmp/out MILES_MODEL=4b MILES_TASK=dapo \\
+      MILES_OUTPUT_DIR=/tmp/out MILES_MODEL=4b \\
       python3 scripts/tpu/run_multislice_tpu_sync.py
 """
 
@@ -28,34 +29,24 @@ import datetime
 import json
 import os
 import pathlib
+import secrets
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import time
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch.distributed as dist
 
-# SGLang-TorchTPU v7x compiler flags (aligned with scripts/tpu/torchtitan_launch.py).
-_SGLANG_LIBTPU_FLAGS = " ".join(
-    [
-        "--xla_tpu_use_associative_scan_emitter=false",
-        "--xla_tpu_scoped_vmem_limit_kib=65472",
-        "--xla_tpu_enable_async_collective_fusion=true",
-        "--xla_tpu_enable_async_collective_fusion_fuse_all_gather=true",
-        "--xla_tpu_enable_async_collective_fusion_multiple_steps=true",
-        "--xla_tpu_overlap_compute_collective_tc=true",
-        "--xla_enable_async_all_gather=true",
-        "--xla_tpu_enable_latency_hiding_scheduler=true",
-        "--xla_latency_hiding_scheduler_rerun=10",
-        "--xla_tpu_enable_sparse_core_collective_offload_all_reduce=false",
-        "--xla_tpu_enable_sparse_core_collective_offload_all_gather=false",
-        "--xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false",
-    ]
-)
+try:
+    from scripts.tpu.torchtitan_launch import _ENGINE_LIBTPU_ARGS, _TRAINER_LIBTPU_ARGS
+except ModuleNotFoundError:
+    from torchtitan_launch import _ENGINE_LIBTPU_ARGS, _TRAINER_LIBTPU_ARGS
 
 _SGLANG_GDN_FP8_IGNORED_LAYERS = (
     "linear_attn.in_proj_qkv,linear_attn.in_proj_z,linear_attn.in_proj_a,"
@@ -76,6 +67,14 @@ _GKE_TPU_ENV_VARS = (
     "MEGASCALE_SLICE_ID",
     "CLOUD_TPU_TASK_ID",
 )
+
+# TPU v7x host has 2x2 physical chips (8 TensorCores).
+_ENGINE_TOPOLOGIES: dict[int, str] = {
+    1: "1,1,1,1",
+    2: "1,1,1,2",
+    4: "1,2,1,2",
+    8: "2,2,1,2",
+}
 
 
 @dataclass(frozen=True)
@@ -142,6 +141,8 @@ MODEL_PRESETS: dict[str, ModelPreset] = {
         default_seq_len=16384,
         default_max_resp=4096,
         default_max_reqs=128,
+        # 96 GB v7x HBM budget under TP=2/EP=2 + online FP8 reload (#2431): ~17.2 GB FP8 weights +
+        # ~9.1 GB KV cache (0.32 -> ~950k tokens) + ~32.9 GB restored BF16 + ~35.4 GB transient staging.
         default_mem_fraction_static=0.32,
         default_routing_replay=True,
         is_gdn=True,
@@ -149,6 +150,12 @@ MODEL_PRESETS: dict[str, ModelPreset] = {
         trainer_libtpu_extra="--xla_tpu_scoped_vmem_limit_kib=65472",
     ),
 }
+
+
+def _engine_topology(tp_size: int) -> str:
+    if tp_size not in _ENGINE_TOPOLOGIES:
+        raise ValueError(f"Unsupported tp_size={tp_size}; expected one of {sorted(_ENGINE_TOPOLOGIES)}")
+    return _ENGINE_TOPOLOGIES[tp_size]
 
 
 def _host_ip() -> str:
@@ -167,6 +174,19 @@ def _resolve_coord_ip(coord_host: str, timeout_s: float = 300.0) -> str:
             if time.monotonic() > deadline:
                 raise
             time.sleep(2.0)
+
+
+def _resolve_admin_api_key(store: dist.TCPStore, *, is_master: bool) -> str:
+    """Share SGLANG_ADMIN_API_KEY via TCPStore, generating a random key on trainer host 0 when unset."""
+    explicit = os.environ.get("SGLANG_ADMIN_API_KEY", "").strip()
+    if is_master:
+        key = explicit or secrets.token_urlsafe(24)
+        store.set("sglang_admin_api_key", key)
+        return key
+    shared = store.get("sglang_admin_api_key").decode()
+    if explicit and explicit != shared:
+        raise ValueError("SGLANG_ADMIN_API_KEY does not match trainer host 0")
+    return shared
 
 
 def _strip_gke_tpu_env() -> None:
@@ -194,7 +214,15 @@ def _stage_dapo_data(src_dir: pathlib.Path, dst_dir: pathlib.Path) -> tuple[path
         shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
         return train_file, eval_file
     subprocess.run(
-        ["hf", "download", "--repo-type", "dataset", "zhuzilin/dapo-math-17k", "--local-dir", str(dst_dir / "dapo-math-17k")],
+        [
+            "hf",
+            "download",
+            "--repo-type",
+            "dataset",
+            "zhuzilin/dapo-math-17k",
+            "--local-dir",
+            str(dst_dir / "dapo-math-17k"),
+        ],
         check=True,
     )
     subprocess.run(
@@ -204,18 +232,78 @@ def _stage_dapo_data(src_dir: pathlib.Path, dst_dir: pathlib.Path) -> tuple[path
     return train_file, eval_file
 
 
-def _wait_health(port: int, timeout_s: float = 1800.0) -> None:
+def _terminate_process_groups(procs: Sequence[subprocess.Popen], grace_s: float = 5.0) -> None:
+    for p in procs:
+        if p.poll() is not None:
+            continue
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+    deadline = time.monotonic() + grace_s
+    for p in procs:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            p.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def _wait_health(
+    port: int,
+    proc: subprocess.Popen,
+    *,
+    timeout_s: float = 1800.0,
+    poll_interval_s: float = 3.0,
+) -> None:
     url = f"http://127.0.0.1:{port}/health"
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            raise RuntimeError(f"SGLang server on port {port} exited before becoming healthy (rc={rc})")
         try:
             with urllib.request.urlopen(url, timeout=5) as resp:
                 if resp.status == 200:
                     return
         except Exception:
             pass
-        time.sleep(3.0)
+        time.sleep(poll_interval_s)
     raise TimeoutError(f"SGLang server on port {port} did not become healthy within {timeout_s}s")
+
+
+def _wait_for_training_done(
+    store: dist.TCPStore,
+    procs: Sequence[subprocess.Popen],
+    *,
+    poll_interval_s: float = 5.0,
+    max_store_errors: int = 5,
+) -> None:
+    """Non-blocking keepalive loop: exits on training_done, child crash, or lost coordinator TCPStore."""
+    consecutive_errors = 0
+    while True:
+        for p in procs:
+            rc = p.poll()
+            if rc is not None:
+                raise RuntimeError(f"Child process pid={p.pid} exited unexpectedly with rc={rc}")
+        try:
+            if store.check(["training_done"]):
+                try:
+                    store.add("peers_done", 1)
+                except Exception:
+                    pass
+                return
+            consecutive_errors = 0
+        except Exception as err:
+            consecutive_errors += 1
+            if consecutive_errors >= max_store_errors:
+                raise RuntimeError(
+                    f"Lost connection to coordinator TCPStore after {consecutive_errors} consecutive failures: {err}"
+                ) from err
+        time.sleep(poll_interval_s)
 
 
 def _launch_rollout_host(
@@ -233,111 +321,111 @@ def _launch_rollout_host(
     admin_api_key: str,
     compile_cache_dir: str,
     extra_sglang_args: str,
+    health_timeout_s: float,
     log_dir: pathlib.Path,
 ) -> None:
+    topo = _engine_topology(tp_size)
     num_engines = 8 // tp_size
-    if 8 % tp_size != 0:
-        raise ValueError(f"tp_size={tp_size} must divide 8 TensorCores per TPU v7x host")
-
     my_ip = _host_ip()
     procs: list[subprocess.Popen] = []
     ports: list[int] = []
-    for slot in range(num_engines):
-        port = 30000 + slot * 10
-        ports.append(port)
-        base_core = slot * tp_size
-        base_sb_port = 31000 + slot * 16
-        sb_addrs = ",".join(f"127.0.0.1:{base_sb_port + i}" for i in range(tp_size))
-        topo = f"1,1,1,{tp_size}" if tp_size <= 2 else f"1,{tp_size // 2},1,2"
+    log_files = []
+    try:
+        for slot in range(num_engines):
+            port = 30000 + slot * 10
+            ports.append(port)
+            base_core = slot * tp_size
+            base_sb_port = 31000 + slot * 16
+            sb_addrs = ",".join(f"127.0.0.1:{base_sb_port + i}" for i in range(tp_size))
 
-        env = os.environ.copy()
-        env.update(
-            {
-                "POD_IP": my_ip,
-                "SGLANG_ADMIN_API_KEY": admin_api_key,
-                "TORCH_TPU_TOPOLOGY": topo,
-                "TORCH_TPU_SLICEBUILDER_ADDRESSES": sb_addrs,
-                "SGLANG_TPU_BASE_DEVICE": str(base_core),
-                "LIBTPU_INIT_ARGS": _SGLANG_LIBTPU_FLAGS,
-                "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
-                "TORCHINDUCTOR_FX_GRAPH_CACHE": "0",
-                "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
-                "TPU_SKIP_MDS_QUERY": "true",
-                "TPU_DISABLE_DIAGNOSTIC_COORDINATOR": "1",
-                "TPU_ENABLE_TELEMETRY": "0",
-            }
-        )
-        if compile_cache_dir:
-            tag = f"{spec.key}_tp{tp_size}_ep{ep_size}_{quant or 'bf16'}_slot{slot}"
-            cache_path = pathlib.Path(compile_cache_dir) / tag
-            cache_path.mkdir(parents=True, exist_ok=True)
-            env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = str(cache_path)
-        if quant == "fp8" and spec.is_gdn:
-            env["SGLANG_FP8_IGNORED_LAYERS"] = _SGLANG_GDN_FP8_IGNORED_LAYERS
+            env = os.environ.copy()
+            env.update(
+                {
+                    "POD_IP": my_ip,
+                    "SGLANG_ADMIN_API_KEY": admin_api_key,
+                    "TORCH_TPU_TOPOLOGY": topo,
+                    "TORCH_TPU_SLICEBUILDER_ADDRESSES": sb_addrs,
+                    "SGLANG_TPU_BASE_DEVICE": str(base_core),
+                    "LIBTPU_INIT_ARGS": _ENGINE_LIBTPU_ARGS,
+                    "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+                    "TORCHINDUCTOR_FX_GRAPH_CACHE": "0",
+                    "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
+                    "TPU_SKIP_MDS_QUERY": "true",
+                    "TPU_DISABLE_DIAGNOSTIC_COORDINATOR": "1",
+                    "TPU_ENABLE_TELEMETRY": "0",
+                }
+            )
+            if compile_cache_dir:
+                tag = f"{spec.key}_tp{tp_size}_ep{ep_size}_{quant or 'bf16'}_slot{slot}"
+                cache_path = pathlib.Path(compile_cache_dir) / tag
+                cache_path.mkdir(parents=True, exist_ok=True)
+                env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = str(cache_path)
+            if quant == "fp8" and spec.is_gdn:
+                env["SGLANG_FP8_IGNORED_LAYERS"] = _SGLANG_GDN_FP8_IGNORED_LAYERS
 
-        cmd = [
-            sys.executable,
-            "-m",
-            "sglang.launch_server",
-            "--model-path",
-            str(model_dir),
-            "--host",
-            "0.0.0.0",
-            "--port",
-            str(port),
-            "--device",
-            "tpu",
-            "--tp-size",
-            str(tp_size),
-            "--ep-size",
-            str(ep_size),
-            "--attention-backend",
-            "pallas_tpu_rpa_batched",
-            "--page-size",
-            "256",
-            "--kv-cache-dtype",
-            "bfloat16",
-            "--mem-fraction-static",
-            str(mem_fraction_static),
-            "--max-running-requests",
-            str(max_reqs),
-            "--torch-compile-max-bs",
-            str(max_reqs),
-            "--skip-server-warmup",
-            "--tpu-compile-tracer",
-            "direct",
-        ]
-        if quant == "fp8":
-            cmd.extend(["--quantization", "fp8", "--tpu-fp8-runtime", fp8_runtime])
-        if spec.sglang_extra_args:
-            cmd.extend(shlex.split(spec.sglang_extra_args))
-        if extra_sglang_args:
-            cmd.extend(shlex.split(extra_sglang_args))
+            cmd = [
+                sys.executable,
+                "-m",
+                "sglang.launch_server",
+                "--model-path",
+                str(model_dir),
+                "--host",
+                "0.0.0.0",
+                "--port",
+                str(port),
+                "--device",
+                "tpu",
+                "--tp-size",
+                str(tp_size),
+                "--ep-size",
+                str(ep_size),
+                "--attention-backend",
+                "pallas_tpu_rpa_batched",
+                "--page-size",
+                "256",
+                "--kv-cache-dtype",
+                "bfloat16",
+                "--mem-fraction-static",
+                str(mem_fraction_static),
+                "--max-running-requests",
+                str(max_reqs),
+                "--torch-compile-max-bs",
+                str(max_reqs),
+                "--skip-server-warmup",
+                "--tpu-compile-tracer",
+                "direct",
+            ]
+            if quant == "fp8":
+                cmd.extend(["--quantization", "fp8", "--tpu-fp8-runtime", fp8_runtime])
+            if spec.sglang_extra_args:
+                cmd.extend(shlex.split(spec.sglang_extra_args))
+            if extra_sglang_args:
+                cmd.extend(shlex.split(extra_sglang_args))
 
-        log_file = open(log_dir / f"sglang_slot{slot}_port{port}.log", "w")
-        procs.append(subprocess.Popen(cmd, env=env, stdout=log_file, stderr=subprocess.STDOUT))
+            log_file = open(log_dir / f"sglang_slot{slot}_port{port}.log", "w")
+            log_files.append(log_file)
+            procs.append(
+                subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            )
 
-    for port in ports:
-        _wait_health(port)
+        for port, proc in zip(ports, procs, strict=True):
+            _wait_health(port, proc, timeout_s=health_timeout_s)
 
-    urls = [f"http://{my_ip}:{p}" for p in ports]
-    store.set(f"rollout_host_{host_idx}_urls", json.dumps(urls))
-    print(f"[rollout {host_idx}] Ready & published: {urls}", flush=True)
+        urls = [f"http://{my_ip}:{p}" for p in ports]
+        store.set(f"rollout_host_{host_idx}_urls", json.dumps(urls))
+        print(f"[rollout {host_idx}] Ready & published: {urls}", flush=True)
 
-    # Stay alive until trainer signals completion.
-    while True:
-        try:
-            if store.get("training_done") == b"1":
-                break
-        except Exception:
-            pass
-        for p in procs:
-            if p.poll() is not None:
-                raise RuntimeError(f"SGLang server exited unexpectedly with rc={p.returncode}")
-        time.sleep(5.0)
-
-    for p in procs:
-        p.terminate()
+        _wait_for_training_done(store, procs)
+    finally:
+        _terminate_process_groups(procs)
+        for lf in log_files:
+            lf.close()
 
 
 def main() -> None:
@@ -350,7 +438,6 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     spec = MODEL_PRESETS[os.environ.get("MILES_MODEL", "4b").strip().lower()]
-    task = os.environ.get("MILES_TASK", "dapo").strip().lower()
     tp_size = int(os.environ.get("MILES_ROLLOUT_TP", str(spec.default_tp)))
     ep_size = int(os.environ.get("MILES_EP_SIZE", str(spec.default_ep)))
     num_rollout = int(os.environ.get("MILES_NUM_ROLLOUT", "100"))
@@ -370,11 +457,13 @@ def main() -> None:
     adam_beta2 = os.environ.get("MILES_ADAM_BETA2", "0.98" if spec.key == "4b" else "0.999")
     eval_interval = os.environ.get("MILES_EVAL_INTERVAL", "10").strip()
     seed = int(os.environ.get("MILES_SEED", "42"))
-    admin_api_key = os.environ.get("SGLANG_ADMIN_API_KEY", "miles-tpu-sync-admin").strip()
     compile_cache_dir = os.environ.get("MILES_COMPILE_CACHE_DIR", "").strip()
     extra_train_args = os.environ.get("MILES_EXTRA_TRAIN_ARGS", "").strip()
     extra_sglang_args = os.environ.get("MILES_EXTRA_SGLANG_ARGS", "").strip()
     hf_model_id = os.environ.get("MILES_HF_MODEL_ID", spec.default_hf_id).strip()
+    health_timeout_s = float(os.environ.get("MILES_ROLLOUT_HEALTH_TIMEOUT_S", "1800"))
+    # Keep TCPStore wait above per-engine cold-compile health timeout so trainer host 0 never times out first.
+    store_timeout_s = float(os.environ.get("MILES_STORE_TIMEOUT_S", str(max(3600.0, health_timeout_s * 2))))
 
     raw_topo = os.environ.get("MILES_TPU_TOPOLOGY", os.environ.get("TPU_TOPOLOGY", "")).strip()
     default_topo = f"2,2,{num_trainer_hosts},2" if role == "trainer" else "2,2,1,2"
@@ -400,8 +489,9 @@ def main() -> None:
         port=29580,
         world_size=num_trainer_hosts + num_rollout_hosts,
         is_master=is_master,
-        timeout=datetime.timedelta(minutes=30),
+        timeout=datetime.timedelta(seconds=store_timeout_s),
     )
+    admin_api_key = _resolve_admin_api_key(store, is_master=is_master)
 
     if role == "rollout":
         _launch_rollout_host(
@@ -418,6 +508,7 @@ def main() -> None:
             admin_api_key=admin_api_key,
             compile_cache_dir=compile_cache_dir,
             extra_sglang_args=extra_sglang_args,
+            health_timeout_s=health_timeout_s,
             log_dir=log_dir,
         )
         return
@@ -427,169 +518,201 @@ def main() -> None:
     trainer_ips = [store.get(f"trainer_host_{i}_ip").decode() for i in range(num_trainer_hosts)]
 
     if host_idx > 0:
-        subprocess.run(
-            ["ray", "start", f"--address={trainer_ips[0]}:6379", "--num-gpus=8", f"--node-ip-address={my_ip}", "--block"],
-            check=True,
+        ray_proc = subprocess.Popen(
+            [
+                "ray",
+                "start",
+                f"--address={trainer_ips[0]}:6379",
+                "--num-gpus=8",
+                f"--node-ip-address={my_ip}",
+                "--block",
+            ],
+            start_new_session=True,
         )
+        try:
+            _wait_for_training_done(store, [ray_proc])
+        finally:
+            subprocess.run(["ray", "stop", "--force"], check=False)
+            _terminate_process_groups([ray_proc])
         return
 
     # Trainer Host 0: start Ray head, wait for workers & rollout engines, submit Miles training job.
-    subprocess.run(
-        ["ray", "start", "--head", "--port=6379", "--dashboard-port=8265", "--num-gpus=8", f"--node-ip-address={my_ip}"],
-        check=True,
-    )
-    engine_urls: list[str] = []
-    for r in range(num_rollout_hosts):
-        engine_urls.extend(json.loads(store.get(f"rollout_host_{r}_urls").decode()))
-
-    train_data, eval_data = _stage_dapo_data(data_src, pathlib.Path("/data/dapo"))
-    sb_addrs = ",".join(f"{ip}:{30100 + c}" for ip in trainer_ips for c in range(8))
-    trainer_libtpu = "--xla_tpu_use_associative_scan_emitter=false"
-    if spec.trainer_libtpu_extra:
-        trainer_libtpu = f"{trainer_libtpu} {spec.trainer_libtpu_extra}"
-
-    runtime_env = {
-        "MILES_ACCELERATOR": "tpu",
-        "MILES_TPU_TRAINER_NODE_IPS": ",".join(trainer_ips),
-        "MILES_EXTERNAL_ENGINE_DISCOVERY_TIMEOUT_S": os.environ.get("MILES_EXTERNAL_ENGINE_DISCOVERY_TIMEOUT_S", "1800"),
-        "TORCH_TPU_TOPOLOGY": trainer_topo,
-        "TORCH_TPU_SLICEBUILDER_ADDRESSES": sb_addrs,
-        "LIBTPU_INIT_ARGS": trainer_libtpu,
-        "TORCH_TPU_TIER2_COMPILATION_CACHE": "miles_trainer",
-        "TORCHINDUCTOR_FX_GRAPH_CACHE": "0",
-        "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
-        "WANDB_X_DISABLE_STATS": "true",
-        "SGLANG_ADMIN_API_KEY": admin_api_key,
-        "MILES_TPU_SYNC_RELEASE_HBM": os.environ.get("MILES_TPU_SYNC_RELEASE_HBM", "1"),
-        "MILES_TPU_SYNC_CHECK_PARITY": os.environ.get("MILES_TPU_SYNC_CHECK_PARITY", "0"),
-    }
-    if compile_cache_dir:
-        t_cache = pathlib.Path(compile_cache_dir) / f"{spec.key}_trn_h{num_trainer_hosts}_seq{seq_len}"
-        t_cache.mkdir(parents=True, exist_ok=True)
-        runtime_env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = str(t_cache)
-
-    train_script = "train_async.py" if fully_async else "train.py"
-    cmd = [
-        "ray",
-        "job",
-        "submit",
-        "--address=http://127.0.0.1:8265",
-        f"--runtime-env-json={json.dumps({'env_vars': runtime_env})}",
-        "--",
-        sys.executable,
-        train_script,
-        "--hf-checkpoint",
-        str(model_dir),
-        "--prompt-data",
-        str(train_data),
-        "--input-key",
-        "prompt",
-        "--label-key",
-        "label",
-        "--apply-chat-template",
-        "--apply-chat-template-kwargs",
-        '{"enable_thinking":false}',
-        "--rollout-shuffle",
-        "--rm-type",
-        "math",
-        "--rollout-max-prompt-len",
-        "1024",
-        "--rollout-seed",
-        str(seed),
-        "--seed",
-        str(seed),
-        "--num-rollout",
-        str(num_rollout),
-        "--rollout-batch-size",
-        str(rollout_bs),
-        "--n-samples-per-prompt",
-        str(n_samples),
-        "--rollout-max-response-len",
-        str(max_resp),
-        "--global-batch-size",
-        str(global_bs),
-        "--advantage-estimator",
-        "grpo",
-        "--eps-clip",
-        "0.2",
-        "--eps-clip-high",
-        "0.28" if task == "dapo" else "0.2",
-        "--optimizer",
-        "adam",
-        "--lr",
-        lr,
-        "--lr-decay-style",
-        "constant",
-        "--weight-decay",
-        weight_decay,
-        "--adam-beta1",
-        "0.9",
-        "--adam-beta2",
-        adam_beta2,
-        "--rollout-external",
-        "--rollout-external-engine-addrs",
-        *engine_urls,
-        "--rollout-num-gpus",
-        str(num_rollout_hosts * 8),
-        "--rollout-num-gpus-per-engine",
-        str(tp_size),
-        "--update-weight-transfer-mode",
-        "tpu-sync",
-        "--update-weight-engine-request-timeout",
-        "600",
-        "--train-backend",
-        "torchtitan",
-        "--titan-model-name",
-        spec.titan_model_name,
-        "--titan-model-flavor",
-        spec.titan_model_flavor,
-        "--seq-length",
-        str(seq_len),
-        "--micro-batch-size",
-        "1",
-        "--gradient-checkpointing",
-        "--distributed-backend",
-        "tpu_dist",
-        "--use-dynamic-batch-size",
-        "--max-tokens-per-gpu",
-        str(seq_len),
-        "--actor-num-nodes",
-        str(num_trainer_hosts),
-        "--actor-num-gpus-per-node",
-        "8",
-        "--num-gpus-per-node",
-        "8",
-    ]
-    if eval_interval:
-        cmd.extend(
-            [
-                "--eval-interval",
-                eval_interval,
-                "--eval-prompt-data",
-                "aime",
-                str(eval_data),
-                "--n-samples-per-eval-prompt",
-                "4",
-                "--eval-max-response-len",
-                str(max_resp),
-                "--eval-top-p",
-                "1",
-            ]
-        )
-    if routing_replay:
-        cmd.append("--use-rollout-routing-replay")
-    if fully_async:
-        cmd.append("--fully-async")
-    if extra_train_args:
-        cmd.extend(shlex.split(extra_train_args))
-
     try:
+        subprocess.run(
+            [
+                "ray",
+                "start",
+                "--head",
+                "--port=6379",
+                "--dashboard-port=8265",
+                "--num-gpus=8",
+                f"--node-ip-address={my_ip}",
+            ],
+            check=True,
+        )
+        engine_urls: list[str] = []
+        for r in range(num_rollout_hosts):
+            engine_urls.extend(json.loads(store.get(f"rollout_host_{r}_urls").decode()))
+
+        train_data, eval_data = _stage_dapo_data(data_src, pathlib.Path("/data/dapo"))
+        sb_addrs = ",".join(f"{ip}:{30100 + c}" for ip in trainer_ips for c in range(8))
+        trainer_libtpu = _TRAINER_LIBTPU_ARGS
+        if spec.trainer_libtpu_extra:
+            trainer_libtpu = f"{trainer_libtpu} {spec.trainer_libtpu_extra}"
+
+        runtime_env = {
+            "MILES_ACCELERATOR": "tpu",
+            "MILES_TPU_TRAINER_NODE_IPS": ",".join(trainer_ips),
+            "MILES_EXTERNAL_ENGINE_DISCOVERY_TIMEOUT_S": os.environ.get(
+                "MILES_EXTERNAL_ENGINE_DISCOVERY_TIMEOUT_S", "1800"
+            ),
+            "TORCH_TPU_TOPOLOGY": trainer_topo,
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES": sb_addrs,
+            "LIBTPU_INIT_ARGS": trainer_libtpu,
+            "TORCH_TPU_TIER2_COMPILATION_CACHE": "miles_trainer",
+            "TORCHINDUCTOR_FX_GRAPH_CACHE": "0",
+            "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
+            "WANDB_X_DISABLE_STATS": "true",
+            "SGLANG_ADMIN_API_KEY": admin_api_key,
+            "MILES_TPU_SYNC_RELEASE_HBM": os.environ.get("MILES_TPU_SYNC_RELEASE_HBM", "1"),
+            "MILES_TPU_SYNC_CHECK_PARITY": os.environ.get("MILES_TPU_SYNC_CHECK_PARITY", "0"),
+        }
+        if compile_cache_dir:
+            t_cache = pathlib.Path(compile_cache_dir) / f"{spec.key}_trn_h{num_trainer_hosts}_seq{seq_len}"
+            t_cache.mkdir(parents=True, exist_ok=True)
+            runtime_env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = str(t_cache)
+
+        train_script = "train_async.py" if fully_async else "train.py"
+        cmd = [
+            "ray",
+            "job",
+            "submit",
+            "--address=http://127.0.0.1:8265",
+            f"--runtime-env-json={json.dumps({'env_vars': runtime_env})}",
+            "--",
+            sys.executable,
+            train_script,
+            "--hf-checkpoint",
+            str(model_dir),
+            "--prompt-data",
+            str(train_data),
+            "--input-key",
+            "prompt",
+            "--label-key",
+            "label",
+            "--apply-chat-template",
+            "--apply-chat-template-kwargs",
+            '{"enable_thinking":false}',
+            "--rollout-shuffle",
+            "--rm-type",
+            "math",
+            "--rollout-max-prompt-len",
+            "1024",
+            "--rollout-seed",
+            str(seed),
+            "--seed",
+            str(seed),
+            "--num-rollout",
+            str(num_rollout),
+            "--rollout-batch-size",
+            str(rollout_bs),
+            "--n-samples-per-prompt",
+            str(n_samples),
+            "--rollout-max-response-len",
+            str(max_resp),
+            "--global-batch-size",
+            str(global_bs),
+            "--advantage-estimator",
+            "grpo",
+            "--eps-clip",
+            "0.2",
+            "--eps-clip-high",
+            "0.28",
+            "--optimizer",
+            "adam",
+            "--lr",
+            lr,
+            "--lr-decay-style",
+            "constant",
+            "--weight-decay",
+            weight_decay,
+            "--adam-beta1",
+            "0.9",
+            "--adam-beta2",
+            adam_beta2,
+            "--rollout-external",
+            "--rollout-external-engine-addrs",
+            *engine_urls,
+            "--rollout-num-gpus",
+            str(num_rollout_hosts * 8),
+            "--rollout-num-gpus-per-engine",
+            str(tp_size),
+            "--update-weight-transfer-mode",
+            "tpu-sync",
+            "--update-weight-engine-request-timeout",
+            "600",
+            "--train-backend",
+            "torchtitan",
+            "--titan-model-name",
+            spec.titan_model_name,
+            "--titan-model-flavor",
+            spec.titan_model_flavor,
+            "--seq-length",
+            str(seq_len),
+            "--micro-batch-size",
+            "1",
+            "--gradient-checkpointing",
+            "--distributed-backend",
+            "tpu_dist",
+            "--use-dynamic-batch-size",
+            "--max-tokens-per-gpu",
+            str(seq_len),
+            "--actor-num-nodes",
+            str(num_trainer_hosts),
+            "--actor-num-gpus-per-node",
+            "8",
+            "--num-gpus-per-node",
+            "8",
+        ]
+        if eval_interval:
+            cmd.extend(
+                [
+                    "--eval-interval",
+                    eval_interval,
+                    "--eval-prompt-data",
+                    "aime",
+                    str(eval_data),
+                    "--n-samples-per-eval-prompt",
+                    "4",
+                    "--eval-max-response-len",
+                    str(max_resp),
+                    "--eval-top-p",
+                    "1",
+                ]
+            )
+        if routing_replay:
+            cmd.append("--use-rollout-routing-replay")
+        if fully_async:
+            cmd.append("--fully-async")
+        if extra_train_args:
+            cmd.extend(shlex.split(extra_train_args))
+
         with open(log_dir / "train.log", "w") as lf:
             proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT)
             if proc.returncode != 0:
                 raise SystemExit(proc.returncode)
     finally:
         store.set("training_done", "1")
+        expected_peers = (num_trainer_hosts - 1) + num_rollout_hosts
+        deadline = time.monotonic() + 15.0
+        while expected_peers > 0 and time.monotonic() < deadline:
+            try:
+                if store.check(["peers_done"]) and int(store.get("peers_done").decode()) >= expected_peers:
+                    break
+            except Exception:
+                break
+            time.sleep(1.0)
+        subprocess.run(["ray", "stop", "--force"], check=False)
 
 
 if __name__ == "__main__":
