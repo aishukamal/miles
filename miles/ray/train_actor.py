@@ -131,6 +131,9 @@ class TrainRayActor(NodeProbeMixin):
         # os.environ.pop("CUDA_VISIBLE_DEVICES", None)
         # os.environ["LOCAL_RANK"] = str(ray.get_gpu_ids()[0])
         os.environ["LOCAL_RANK"] = str(get_local_gpu_id())
+        if current_platform.device_type == "tpu":
+            local_world = min(self._world_size, getattr(args, "actor_num_gpus_per_node", 8))
+            os.environ["LOCAL_WORLD_SIZE"] = str(local_world)
         if args.update_weight_transfer_mode == "ici":
             # at construction, not in init(): the engine sharing the slice cannot finish starting (and be
             # discovered) until the trainer joins it, and init() runs after discovery

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import socket
 from argparse import Namespace
 from pathlib import Path
@@ -68,6 +69,15 @@ class InfoActor:
 
 def sort_key(x):
     index, node_identifier, gpu_id = x
+    # Optional explicit host ordering (e.g. multi-host TPU slice topology order).
+    topo_hosts = [h.strip() for h in os.environ.get("MILES_TPU_TRAINER_NODE_IPS", "").split(",") if h.strip()]
+    if topo_hosts:
+        try:
+            resolved = node_identifier if node_identifier in topo_hosts else socket.gethostbyname(node_identifier)
+            if resolved in topo_hosts:
+                return ([topo_hosts.index(resolved)], int(gpu_id))
+        except OSError:
+            pass
     # Sort by node IP number and then by GPU ID
     try:
         # try to parse it as an IP address.

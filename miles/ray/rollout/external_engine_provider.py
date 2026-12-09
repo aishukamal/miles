@@ -1,6 +1,7 @@
 import asyncio
 import ipaddress
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -20,6 +21,11 @@ from miles.utils.workers.worker_spec import HostAndPort, NamedHostAndPorts
 logger = logging.getLogger(__name__)
 
 DISCOVERY_TIMEOUT_SECONDS = 600.0
+
+
+def _discovery_timeout_seconds() -> float:
+    raw = os.environ.get("MILES_EXTERNAL_ENGINE_DISCOVERY_TIMEOUT_S", "").strip()
+    return float(raw) if raw else DISCOVERY_TIMEOUT_SECONDS
 
 _EXTERNAL_ENGINE_POOL_ID = "external-inference-engine-0"
 _EXTERNAL_MODEL_ID = "default"
@@ -236,20 +242,22 @@ async def _discover_external_engine(url: str, *, api_key: str | None) -> _Extern
 
 
 async def _fetch_server_info_with_retry(
-    url: str, *, api_key: str | None, timeout_seconds: float = DISCOVERY_TIMEOUT_SECONDS
+    url: str, *, api_key: str | None, timeout_seconds: float | None = None
 ) -> dict[str, Any]:
+    effective_timeout = _discovery_timeout_seconds() if timeout_seconds is None else timeout_seconds
+
     async def _attempt(_remaining_seconds: float) -> dict[str, Any]:
         return await SGLangApiClient(server_url=url, api_key=api_key).get_server_info()
 
     try:
         return await retry_until_deadline(
             _attempt,
-            total_seconds=timeout_seconds,
+            total_seconds=effective_timeout,
             retry_on=(httpx.HTTPError, OSError),
             log_fields=dict(op="discover_external_engine", url=url),
         )
     except (httpx.HTTPError, OSError) as e:
-        raise TimeoutError(f"External engine {url} did not answer /server_info within {timeout_seconds}s") from e
+        raise TimeoutError(f"External engine {url} did not answer /server_info within {effective_timeout}s") from e
 
 
 # ============================== args cross-check ==============================
