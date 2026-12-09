@@ -49,8 +49,7 @@ except ModuleNotFoundError:
     from torchtitan_launch import _ENGINE_LIBTPU_ARGS, _TRAINER_LIBTPU_ARGS
 
 _SGLANG_GDN_FP8_IGNORED_LAYERS = (
-    "linear_attn.in_proj_qkv,linear_attn.in_proj_z,linear_attn.in_proj_a,"
-    "linear_attn.in_proj_b,linear_attn.out_proj"
+    "linear_attn.in_proj_qkv,linear_attn.in_proj_z,linear_attn.in_proj_a," "linear_attn.in_proj_b,linear_attn.out_proj"
 )
 
 _GKE_TPU_ENV_VARS = (

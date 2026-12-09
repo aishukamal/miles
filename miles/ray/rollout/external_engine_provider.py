@@ -27,6 +27,7 @@ def _discovery_timeout_seconds() -> float:
     raw = os.environ.get("MILES_EXTERNAL_ENGINE_DISCOVERY_TIMEOUT_S", "").strip()
     return float(raw) if raw else DISCOVERY_TIMEOUT_SECONDS
 
+
 _EXTERNAL_ENGINE_POOL_ID = "external-inference-engine-0"
 _EXTERNAL_MODEL_ID = "default"
 

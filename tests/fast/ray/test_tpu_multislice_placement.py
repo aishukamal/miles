@@ -8,10 +8,7 @@ import pytest
 from scripts.tpu import run_multislice_tpu_sync as launcher
 
 from miles.ray.placement_group import sort_key
-from miles.ray.rollout.external_engine_provider import (
-    DISCOVERY_TIMEOUT_SECONDS,
-    _discovery_timeout_seconds,
-)
+from miles.ray.rollout.external_engine_provider import DISCOVERY_TIMEOUT_SECONDS, _discovery_timeout_seconds
 
 
 def test_sort_key_respects_tpu_trainer_node_ips(monkeypatch) -> None:
