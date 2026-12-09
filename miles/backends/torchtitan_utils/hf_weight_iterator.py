@@ -1,6 +1,7 @@
 import functools
 import glob
 import json
+import logging
 import math
 import os
 import re
@@ -24,6 +25,8 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_t
 )
 from miles.platforms import current_platform
 from miles.utils.hf_utils.config import load_hf_config
+
+logger = logging.getLogger(__name__)
 
 
 class TitanHfWeightIterator(HfWeightIteratorBase):
@@ -104,6 +107,13 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             converted.update(sd_adapter.to_hf({key: experts[key]}))
         for name, tensor in sorted(converted.items()):
             block = fsdp_dim0_block(tensor)
+            if block is None and isinstance(tensor, DTensor) and tensor.ndim >= 2 and tensor.numel() >= 1_000_000:
+                logger.warning(
+                    "[tpu-sync] %s (shape=%s, placements=%s) fell back to full-tensor gather instead of local dim-0 shard export",
+                    name,
+                    tuple(tensor.shape),
+                    tensor.placements,
+                )
             local = tensor.to_local() if block is not None else gather_full_param(tensor)
             local = self._to_engine_dtype(name, local).to(device).contiguous()
             if block is None or local._base is not None or local.storage_offset() != 0:

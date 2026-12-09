@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 
 def _sync_accelerator() -> None:
-    if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+    if torch.accelerator.is_available():
         torch.accelerator.synchronize()
 
 
