@@ -1766,6 +1766,12 @@ def miles_validate_args(args):
         assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
         assert args.prefill_num_servers is None, "tpu-sync weight transfer does not support PD yet."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
+        assert (
+            args.pipeline_model_parallel_size == 1
+        ), "tpu-sync weight transfer does not support pipeline parallelism yet."
+        assert (
+            not args.sglang_speculative_algorithm and not args.enable_mtp_training
+        ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
 
     if args.update_weight_transfer_mode == "ici":
         assert (

@@ -25,7 +25,6 @@ from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
-from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.utils import async_utils
 from miles.utils.distributed_utils import get_gloo_group
 
@@ -203,10 +202,12 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
     ) -> dict[str, float]:
         timings: dict[str, float] = {}
         updaters = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
+        if not updaters:
+            raise RuntimeError("[tpu-sync] no healthy rollout engines available for weight sync")
         t_init0 = time.perf_counter()
         just_initialized = False
         if not self._receivers_registered:
-            _call_engines(
+            updaters = _call_engines(
                 updaters,
                 "tpu_sync.init_receiver",
                 lambda updater: dict(
@@ -221,18 +222,16 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             )
             self._receivers_registered = True
             just_initialized = True
-            updaters = [u for u in updaters if not u.is_errored]
         timings["tpu_sync/init_receiver_s"] = time.perf_counter() - t_init0
 
         t_prep0 = time.perf_counter()
         if self._release_staging_hbm and not just_initialized:
-            _call_engines(
+            updaters = _call_engines(
                 updaters,
                 "tpu_sync.prepare_receive",
                 lambda updater: {"sync_uuid": sync_uuid},
                 flush_cache=False,
             )
-            updaters = [u for u in updaters if not u.is_errored]
         timings["tpu_sync/prepare_receive_s"] = time.perf_counter() - t_prep0
 
         src_units = [_unit_id("trainer", rank) for rank in range(dist.get_world_size())]
@@ -261,7 +260,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
 
         check_this_sync = self._check_parity and sync_uuid in (1, 2)
         t_inst0 = time.perf_counter()
-        _call_engines(
+        updaters = _call_engines(
             updaters,
             "tpu_sync.install",
             lambda updater: {"sync_uuid": sync_uuid, "snapshot_parity": check_this_sync},
@@ -285,7 +284,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         return timings
 
 
-def _call_engines(updaters, handler: str, payload_of, *, flush_cache: bool) -> None:
+def _call_engines(updaters, handler: str, payload_of, *, flush_cache: bool) -> list:
     futures = [
         updater.submit_client_call(
             "plugin_weight_update",
@@ -298,12 +297,17 @@ def _call_engines(updaters, handler: str, payload_of, *, flush_cache: bool) -> N
     results = async_utils.wait_futures(futures)
     for updater, res in zip(updaters, results, strict=True):
         if res is None:
-            raise RuntimeError(
-                f"[tpu-sync] {handler} RPC failed/timed out on cell {updater.cell_id} (errored={updater.is_errored})"
-            )
-        if isinstance(res, dict) and not res.get("success", True):
-            raise RuntimeError(f"[tpu-sync] {handler} rejected by cell {updater.cell_id}: {res}")
-    check_weight_sync_results(results, is_lora=False)
+            if not updater.is_errored:
+                updater.mark_errored(
+                    RuntimeError(f"[tpu-sync] {handler} RPC failed/timed out on cell {updater.cell_id}")
+                )
+            continue
+        if isinstance(res, dict) and res.get("success") is False:
+            updater.mark_errored(RuntimeError(f"[tpu-sync] {handler} rejected by cell {updater.cell_id}: {res}"))
+    alive = [u for u in updaters if not u.is_errored]
+    if not alive:
+        raise RuntimeError(f"[tpu-sync] {handler} failed on all rollout engines")
+    return alive
 
 
 def _full_shapes(local_weights: list[_LocalWeight]) -> dict[str, list[int]]:

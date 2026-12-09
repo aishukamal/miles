@@ -1376,3 +1376,38 @@ def test_titan_iterator_skips_checkpoint_towers_owned_by_other_pp_rank(tmp_path)
     assert [name for name, _ in emitted_first] == ["audio.encoder.weight"]
     assert [name for name, _ in emitted_second] == ["audio.encoder.weight"]
     assert mock_all_gather.call_count == 1
+
+
+def test_fsdp_dim0_block(rank_1_of_4_mesh):
+    def _dtensor(shape: tuple[int, ...], local_shape: tuple[int, ...], placements, mesh=rank_1_of_4_mesh) -> DTensor:
+        return DTensor.from_local(
+            torch.zeros(local_shape),
+            mesh,
+            placements,
+            shape=shape,
+            stride=torch.empty(shape).stride(),
+            run_check=False,
+        )
+
+    # Non-DTensor and 1D tensors always gather whole (None).
+    assert titan_weight_iterator.fsdp_dim0_block(torch.zeros(8, 16)) is None
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((8,), (2,), [Shard(0)])) is None
+
+    # 1D mesh (4,) on rank 1: even dim-0 split vs. uneven split vs. non-dim-0 placements.
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((8, 16), (2, 16), [Shard(0)])) == (4, 1)
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((6, 16), (2, 16), [Shard(0)])) is None
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((8, 16), (8, 16), [Replicate()])) is None
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((8, 16), (8, 4), [Shard(1)])) is None
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((8, 4), (8, 1), [Shard(1)])) is None
+
+    # 2D mesh (edp_shard=2, ep=2) on rank 1 -> mesh coordinate (0, 1).
+    mesh_2d = init_device_mesh("cpu", (2, 2), mesh_dim_names=("edp_shard", "ep"))
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((8, 16), (2, 16), [Shard(0), Shard(0)], mesh_2d)) == (4, 1)
+    assert titan_weight_iterator.fsdp_dim0_block(
+        _dtensor((256, 32, 16), (64, 32, 16), [Shard(0), Shard(0)], mesh_2d)
+    ) == (4, 1)
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((6, 16), (1, 16), [Shard(0), Shard(0)], mesh_2d)) is None
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((8, 16), (4, 16), [Replicate(), Shard(0)], mesh_2d)) == (2, 1)
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((8, 16), (4, 16), [Shard(0), Replicate()], mesh_2d)) == (2, 0)
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((8, 16), (4, 8), [Shard(0), Shard(1)], mesh_2d)) is None
+    assert titan_weight_iterator.fsdp_dim0_block(_dtensor((8, 16), (8, 8), [Replicate(), Shard(1)], mesh_2d)) is None

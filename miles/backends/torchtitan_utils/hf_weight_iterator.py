@@ -1,6 +1,7 @@
 import functools
 import glob
 import json
+import math
 import os
 import re
 from collections.abc import Iterator
@@ -9,7 +10,7 @@ from dataclasses import dataclass, replace
 import safetensors
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
@@ -268,26 +269,24 @@ def fsdp_dim0_block(param: torch.Tensor) -> tuple[int, int] | None:
     """Return ``(count, index)`` if this rank holds even dim-0 block ``index`` of ``count``, else ``None``."""
     if not isinstance(param, DTensor) or param.ndim < 2:
         return None
+    if any(not (isinstance(p, Replicate) or (type(p) is Shard and p.dim == 0)) for p in param.placements):
+        return None
+    count = math.prod(param.device_mesh.size(d) for d, p in enumerate(param.placements) if type(p) is Shard)
+    if count <= 1 or param.shape[0] % count != 0:
+        return None
     if param.device_mesh.ndim == 1:
-        (placement,) = param.placements
-        if type(placement) is not Shard or placement.dim != 0:
-            return None
-        count = param.device_mesh.size(0)
-        if count <= 1 or param.shape[0] % count != 0:
-            return None
         return count, param.device_mesh.get_local_rank(0)
     # 2D/ND mesh (e.g. HSDP / FSDP+EP): check whether local slice is an even dim-0 block.
     local_shape, global_offset = compute_local_shape_and_global_offset(
         param.shape, param.device_mesh, param.placements
     )
+    expected_dim0 = param.shape[0] // count
     if (
-        local_shape[0] < param.shape[0]
+        local_shape[0] == expected_dim0
         and tuple(local_shape[1:]) == tuple(param.shape[1:])
-        and param.shape[0] % local_shape[0] == 0
-        and global_offset[0] % local_shape[0] == 0
+        and global_offset[0] % expected_dim0 == 0
     ):
-        count = param.shape[0] // local_shape[0]
-        return count, global_offset[0] // local_shape[0]
+        return count, global_offset[0] // expected_dim0
     return None
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -219,3 +220,130 @@ def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm_and_parity(monkeypa
             "tpu_sync.install",
         ]
         assert len(placeholder_ctrl.transfers) == 3
+
+
+def _patch_protocol_runtime(ctrl: _FakeController, created_ws: list[_FakeSynchronizer]):
+    class _FakeFacade:
+        def __init__(self, address: str, name_resolver=None) -> None:
+            self.address = address
+
+        def register_work_unit(self, unit_id, *_args, **_kwargs) -> None:
+            ctrl.registered.add(unit_id)
+
+    def _make_ws(tensors, *, parallelism: int, bind_ip: str) -> _FakeSynchronizer:
+        ws = _FakeSynchronizer(tensors, parallelism=parallelism, bind_ip=bind_ip)
+        created_ws.append(ws)
+        return ws
+
+    fake_ctrl_module = SimpleNamespace(
+        RaidenController=lambda port=0: ctrl,
+        RaidenControllerServer=_FakeControllerServer,
+        RaidenControllerClientFacade=_FakeFacade,
+        RaidenMemoryType=SimpleNamespace(DRAM="DRAM"),
+    )
+    return (
+        patch.object(proto_mod, "_controller_module", return_value=fake_ctrl_module),
+        patch.object(proto_mod, "_new_weight_synchronizer", side_effect=_make_ws),
+        patch.object(proto_mod, "_unit_id", side_effect=lambda job, rank: f"{job}/{rank}"),
+        patch.object(proto_mod, "_trainer_variable", side_effect=lambda i, n, t, b: (i, n, tuple(t.shape), b)),
+        patch.object(proto_mod, "_local_ip", return_value="127.0.0.1"),
+        patch.object(proto_mod, "get_gloo_group", return_value=None),
+        patch("torch.distributed.get_rank", return_value=0),
+        patch("torch.distributed.get_world_size", return_value=1),
+        patch("torch.distributed.barrier"),
+        patch("torch.distributed.all_gather_object", side_effect=lambda out, obj, group=None: out.__setitem__(0, obj)),
+        patch("torch.distributed.broadcast_object_list"),
+    )
+
+
+def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units(monkeypatch) -> None:
+    monkeypatch.setenv("MILES_TPU_SYNC_RELEASE_HBM", "1")
+    monkeypatch.setenv("MILES_TPU_SYNC_CHECK_PARITY", "0")
+    ctrl = _FakeController()
+    eng0 = _FakeEngine(ctrl)
+    eng1 = _FakeEngine(ctrl)
+    fail_handlers: dict[int, set[str]] = {0: set(), 1: set()}
+
+    def _wrap(eng: _FakeEngine, idx: int):
+        orig = eng.plugin_weight_update
+
+        async def _wrapped(handler: str, payload: dict, flush_cache: bool = False) -> dict:
+            if handler in fail_handlers[idx]:
+                raise ConnectionError(f"engine {idx} unreachable during {handler}")
+            return await orig(handler, payload, flush_cache=flush_cache)
+
+        eng.plugin_weight_update = _wrapped
+
+    _wrap(eng0, 0)
+    _wrap(eng1, 1)
+
+    protocol = UpdateWeightTpuSync(
+        Namespace(update_weight_engine_request_timeout=30, ft_components=("weight_update",))
+    )
+    protocol.connect(
+        rollout_engines=[eng0, eng1],
+        engine_gpu_counts=[4, 4],
+        engine_gpu_offsets=[0, 4],
+        engine_cell_ids=["cell-0", "cell-1"],
+        parallel_state=None,
+        placement=None,
+        selector="all",
+    )
+    iterator = _FakeIterator([("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16), (2, 0))])
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+
+        # Sync #1: both engines healthy -> 8 dst_units.
+        protocol.transfer(iterator)
+        assert len(ctrl.transfers[-1]["dst_units"]) == 8
+
+        # Sync #2: cell-1 fails during prepare_receive -> skipped and omitted from dst_units.
+        eng0.calls.clear()
+        eng1.calls.clear()
+        fail_handlers[1].add("tpu_sync.prepare_receive")
+        protocol.transfer(iterator)
+        assert not protocol.cell_updaters_of_cell_id["cell-0"].is_errored
+        assert protocol.cell_updaters_of_cell_id["cell-1"].is_errored
+        assert ctrl.transfers[-1]["dst_units"] == [f"engine-cell-0/{r}" for r in range(4)]
+        assert [h for h, _ in eng0.calls] == ["tpu_sync.prepare_receive", "tpu_sync.install"]
+        assert eng1.calls == []
+
+        # Sync #3: if the last remaining healthy engine also fails, transfer raises.
+        fail_handlers[0].add("tpu_sync.prepare_receive")
+        with pytest.raises(RuntimeError, match="failed on all rollout engines"):
+            protocol.transfer(iterator)
+
+
+def test_fail_fast_raises_on_single_engine_rejection_without_ft(monkeypatch) -> None:
+    monkeypatch.setenv("MILES_TPU_SYNC_RELEASE_HBM", "1")
+    monkeypatch.setenv("MILES_TPU_SYNC_CHECK_PARITY", "0")
+    ctrl = _FakeController()
+    eng0 = _FakeEngine(ctrl)
+    eng1 = _FakeEngine(ctrl)
+
+    async def _reject(handler: str, payload: dict, flush_cache: bool = False) -> dict:
+        return {"success": False, "error": "rejected"}
+
+    eng1.plugin_weight_update = _reject
+
+    protocol = UpdateWeightTpuSync(Namespace(update_weight_engine_request_timeout=30, ft_components=()))
+    protocol.connect(
+        rollout_engines=[eng0, eng1],
+        engine_gpu_counts=[4, 4],
+        engine_gpu_offsets=[0, 4],
+        engine_cell_ids=["cell-0", "cell-1"],
+        parallel_state=None,
+        placement=None,
+        selector="all",
+    )
+    iterator = _FakeIterator([("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16), (2, 0))])
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+        with pytest.raises(RuntimeError, match="rejected by cell cell-1"):
+            protocol.transfer(iterator)
