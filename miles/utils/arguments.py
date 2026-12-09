@@ -1262,7 +1262,7 @@ def miles_validate_args(args):
 
     validate_length_penalty_args(args)
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
+    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "tpu-sync"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and args.colocate:
         raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
@@ -1758,6 +1758,14 @@ def miles_validate_args(args):
                 "--update-weight-transfer-mode=disk-delta cannot resume from a training checkpoint: "
                 f"Requested --load={args.requested_load}."
             )
+
+    if args.update_weight_transfer_mode == "tpu-sync":
+        assert (
+            args.train_backend == "torchtitan"
+        ), "tpu-sync weight transfer is implemented for the torchtitan trainer only."
+        assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
+        assert args.prefill_num_servers is None, "tpu-sync weight transfer does not support PD yet."
+        assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
 
     if args.update_weight_transfer_mode == "ici":
         assert (

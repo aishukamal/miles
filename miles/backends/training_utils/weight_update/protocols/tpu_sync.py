@@ -1,0 +1,408 @@
+"""Weight sync over tpu-sync: trainer FSDP/EP local shards -> rollout TP/EP slices over DCN.
+
+Rank 0 hosts an in-process tpu-sync RaidenController; each trainer rank binds its
+local FSDP / EP dim-0 shards (zero full-model All-Gather), registers once, and
+rank 0 coordinates one resharded transfer to all connected SGLang-TorchTPU engines
+via /plugin_weight_update (tpu_sync.init_receiver / prepare_receive /
+install / verify_parity).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import socket
+import time
+from collections.abc import Iterator, Sequence
+
+import ray
+import torch
+import torch.distributed as dist
+
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.training_utils.parallel import ParallelState
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
+from miles.backends.training_utils.weight_update.session import check_weight_sync_results
+from miles.utils import async_utils
+from miles.utils.distributed_utils import get_gloo_group
+
+logger = logging.getLogger(__name__)
+
+
+def _sync_accelerator() -> None:
+    if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+        torch.accelerator.synchronize()
+
+
+@contextlib.contextmanager
+def fail_on_every_rank(stage: str) -> Iterator[None]:
+    """Propagate any rank's exception to all ranks so no rank hangs at the next collective."""
+    exc: BaseException | None = None
+    try:
+        yield
+    except BaseException as err:  # noqa: BLE001
+        exc = err
+    rank = dist.get_rank()
+    world = dist.get_world_size()
+    errors: list[str | None] = [None] * world
+    msg = f"rank {rank}: {type(exc).__name__}: {exc}" if exc is not None else None
+    dist.all_gather_object(errors, msg, group=get_gloo_group())
+    if exc is not None:
+        raise exc
+    peer_errors = [e for e in errors if e is not None]
+    if peer_errors:
+        raise RuntimeError(f"{stage} failed on peer rank(s): {' | '.join(peer_errors)}")
+
+
+# (HF name, local tensor, (count, index) of a dim-0 FSDP/EP shard or None for whole tensor)
+_LocalWeight = tuple[str, torch.Tensor, tuple[int, int] | None]
+
+
+class UpdateWeightTpuSync(WeightTransferProtocol):
+    """Cross-slice DCN weight transfer protocol powered by google/tpu-sync."""
+
+    streams_buckets = False
+
+    def __init__(self, args) -> None:
+        super().__init__(args)
+        self._parallelism = int(os.environ.get("MILES_TPU_SYNC_PARALLELISM", "8"))
+        self._group_size = int(os.environ.get("MILES_TPU_SYNC_GROUP_SIZE", "16"))
+        self._registration_timeout_s = float(os.environ.get("MILES_TPU_SYNC_REG_TIMEOUT_S", "120.0"))
+        self._release_staging_hbm = os.environ.get("MILES_TPU_SYNC_RELEASE_HBM", "1") != "0"
+        self._check_parity = os.environ.get("MILES_TPU_SYNC_CHECK_PARITY", "0") == "1"
+
+        self._synchronizer = None
+        self._signature: list[tuple] | None = None
+        self._controller_address: str | None = None
+        self._controller = None
+        self._controller_server = None
+        self._receivers_registered = False
+        self._sync_counter = 0
+
+    def connect(
+        self,
+        rollout_engines: Sequence[SGLangApiClient],
+        engine_gpu_counts: Sequence[int] | None,
+        engine_gpu_offsets: Sequence[int] | None,
+        engine_cell_ids: Sequence[str],
+        parallel_state: ParallelState,
+        placement: WeightUpdatePlacement,
+        selector: str,
+    ) -> None:
+        self.rollout_engines = rollout_engines
+        self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, rollout_engines, engine_cell_ids)
+        self.group_name = "miles-tpu-sync"
+        self.is_sender = True
+        self._engine_tp_sizes = dict(zip(engine_cell_ids, engine_gpu_counts or (), strict=True))
+        self._receivers_registered = False
+
+    def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
+        raise NotImplementedError("tpu-sync transfers all base weights inside transfer()")
+
+    def transfer(self, hf_weight_iterator) -> None:
+        t0 = time.perf_counter()
+        local_weights = list(hf_weight_iterator.iter_local_weights())
+        _sync_accelerator()
+        t_iter = time.perf_counter()
+
+        self._ensure_controller()
+        with fail_on_every_rank("[tpu-sync] bind weights"):
+            self._bind(local_weights)
+        # Ensure every trainer rank has finished bind_weights() before rank 0 triggers start_transfer().
+        dist.barrier(group=get_gloo_group())
+        t_bind = time.perf_counter()
+
+        self._sync_counter += 1
+        sync_uuid = self._sync_counter
+        transfer_timings: dict[str, float] = {}
+        with fail_on_every_rank("[tpu-sync] transfer"):
+            if dist.get_rank() == 0:
+                transfer_timings = self._push(
+                    weight_shapes=_full_shapes(local_weights),
+                    weight_dtypes=_wire_dtypes(local_weights),
+                    sync_uuid=sync_uuid,
+                )
+        dist.barrier(group=get_gloo_group())
+        t_push = time.perf_counter()
+
+        # Release trainer HBM holds immediately after the transfer completes.
+        self._synchronizer.unbind_weights()
+        t_end = time.perf_counter()
+
+        if dist.get_rank() == 0:
+            total_s = t_end - t0
+            self.update_weight_metrics.update(
+                {
+                    "tpu_sync/iter_local_s": t_iter - t0,
+                    "tpu_sync/bind_s": t_bind - t_iter,
+                    "tpu_sync/total_transfer_s": total_s,
+                    **transfer_timings,
+                }
+            )
+            logger.info(
+                "[tpu-sync] sync#%d total=%.3fs (iter=%.3fs bind=%.3fs init=%.3fs prep=%.3fs "
+                "xfer=%.3fs install=%.3fs parity=%.3fs unbind=%.3fs)",
+                sync_uuid,
+                total_s,
+                t_iter - t0,
+                t_bind - t_iter,
+                transfer_timings.get("tpu_sync/init_receiver_s", 0.0),
+                transfer_timings.get("tpu_sync/prepare_receive_s", 0.0),
+                transfer_timings.get("tpu_sync/d2h_net_s", 0.0),
+                transfer_timings.get("tpu_sync/engine_install_s", 0.0),
+                transfer_timings.get("tpu_sync/parity_check_s", 0.0),
+                t_end - t_push,
+            )
+
+    def _ensure_controller(self) -> None:
+        if self._controller_address is not None:
+            return
+        with fail_on_every_rank("[tpu-sync] start controller"):
+            if dist.get_rank() == 0:
+                module = _controller_module()
+                self._controller = module.RaidenController(port=0)
+                self._controller_server = module.RaidenControllerServer(self._controller)
+                port = self._controller_server.start()
+                self._controller_address = f"{_local_ip()}:{port}"
+                logger.info("[tpu-sync] RaidenController started at %s", self._controller_address)
+        address = [self._controller_address]
+        dist.broadcast_object_list(address, src=0, group=get_gloo_group())
+        self._controller_address = address[0]
+
+    def _bind(self, local_weights: list[_LocalWeight]) -> None:
+        signature = [(name, tuple(t.shape), t.dtype, block) for name, t, block in local_weights]
+        tensors = [[t] for _, t, _ in local_weights]
+        if signature == self._signature:
+            self._synchronizer.bind_weights(tensors)
+            return
+        bind_ip = _local_ip()
+        self._synchronizer = _new_weight_synchronizer(tensors, parallelism=self._parallelism, bind_ip=bind_ip)
+        self._signature = signature
+        fsdp_size = max([1] + [block[0] for _, _, block in local_weights if block is not None])
+        data_addr = _pick_data_endpoint(self._synchronizer, bind_ip, dist.get_rank())
+        _controller_module().RaidenControllerClientFacade(
+            self._controller_address, name_resolver=None
+        ).register_work_unit(
+            _unit_id("trainer", dist.get_rank()),
+            [data_addr],
+            f"{bind_ip}:{self._synchronizer.listener_port}",
+            mesh_shape=[fsdp_size, 1],
+            variables=[_trainer_variable(i, name, t, block) for i, (name, t, block) in enumerate(local_weights)],
+            mesh_axes=["fsdp", "tp"],
+        )
+
+    def _push(
+        self,
+        *,
+        weight_shapes: dict[str, list[int]],
+        weight_dtypes: dict[str, str],
+        sync_uuid: int,
+    ) -> dict[str, float]:
+        timings: dict[str, float] = {}
+        updaters = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
+        t_init0 = time.perf_counter()
+        just_initialized = False
+        if not self._receivers_registered:
+            _call_engines(
+                updaters,
+                "tpu_sync.init_receiver",
+                lambda updater: dict(
+                    controller_address=self._controller_address,
+                    job_name=_engine_job_name(updater.cell_id),
+                    weight_shapes=weight_shapes,
+                    weight_dtypes=weight_dtypes,
+                    parallelism=self._parallelism,
+                    release_staging_hbm=self._release_staging_hbm,
+                ),
+                flush_cache=False,
+            )
+            self._receivers_registered = True
+            just_initialized = True
+            updaters = [u for u in updaters if not u.is_errored]
+        timings["tpu_sync/init_receiver_s"] = time.perf_counter() - t_init0
+
+        t_prep0 = time.perf_counter()
+        if self._release_staging_hbm and not just_initialized:
+            _call_engines(
+                updaters,
+                "tpu_sync.prepare_receive",
+                lambda updater: {"sync_uuid": sync_uuid},
+                flush_cache=False,
+            )
+            updaters = [u for u in updaters if not u.is_errored]
+        timings["tpu_sync/prepare_receive_s"] = time.perf_counter() - t_prep0
+
+        src_units = [_unit_id("trainer", rank) for rank in range(dist.get_world_size())]
+        dst_units = [
+            _unit_id(_engine_job_name(u.cell_id), rank)
+            for u in updaters
+            for rank in range(self._engine_tp_sizes[u.cell_id])
+        ]
+        _wait_for_registration(self._controller, src_units + dst_units, timeout_s=self._registration_timeout_s)
+
+        t_xfer0 = time.perf_counter()
+        transfer = self._controller.start_transfer(
+            src_units=src_units,
+            dst_units=dst_units,
+            dst_mem_type=_controller_module().RaidenMemoryType.DRAM,
+            use_block_chunks=True,
+            is_sender=True,
+            expected_block_count=0,
+            parallelism=self._parallelism,
+            group_size=self._group_size,
+            uuid=sync_uuid,
+            req_id=f"miles-{sync_uuid}-{time.time_ns()}",
+        )
+        async_utils.run(transfer.wait())
+        timings["tpu_sync/d2h_net_s"] = time.perf_counter() - t_xfer0
+
+        check_this_sync = self._check_parity and sync_uuid in (1, 2)
+        t_inst0 = time.perf_counter()
+        _call_engines(
+            updaters,
+            "tpu_sync.install",
+            lambda updater: {"sync_uuid": sync_uuid, "snapshot_parity": check_this_sync},
+            flush_cache=False,
+        )
+        timings["tpu_sync/engine_install_s"] = time.perf_counter() - t_inst0
+
+        t_par0 = time.perf_counter()
+        if check_this_sync:
+            _call_engines(
+                updaters,
+                "tpu_sync.verify_parity",
+                lambda updater: {
+                    "sync_uuid": sync_uuid,
+                    "expect_equal": sync_uuid == 1,
+                    "expect_changed": sync_uuid == 2,
+                },
+                flush_cache=False,
+            )
+        timings["tpu_sync/parity_check_s"] = time.perf_counter() - t_par0
+        return timings
+
+
+def _call_engines(updaters, handler: str, payload_of, *, flush_cache: bool) -> None:
+    futures = [
+        updater.submit_client_call(
+            "plugin_weight_update",
+            handler=handler,
+            payload=payload_of(updater),
+            flush_cache=flush_cache,
+        )
+        for updater in updaters
+    ]
+    results = async_utils.wait_futures(futures)
+    for updater, res in zip(updaters, results, strict=True):
+        if res is None:
+            raise RuntimeError(
+                f"[tpu-sync] {handler} RPC failed/timed out on cell {updater.cell_id} (errored={updater.is_errored})"
+            )
+        if isinstance(res, dict) and not res.get("success", True):
+            raise RuntimeError(f"[tpu-sync] {handler} rejected by cell {updater.cell_id}: {res}")
+    check_weight_sync_results(results, is_lora=False)
+
+
+def _full_shapes(local_weights: list[_LocalWeight]) -> dict[str, list[int]]:
+    return {name: _full_shape(t, block) for name, t, block in local_weights}
+
+
+def _wire_dtypes(local_weights: list[_LocalWeight]) -> dict[str, str]:
+    return {name: str(t.dtype).removeprefix("torch.") for name, t, _ in local_weights}
+
+
+def _full_shape(tensor: torch.Tensor, block: tuple[int, int] | None) -> list[int]:
+    shape = list(tensor.shape)
+    if block is not None:
+        shape[0] *= block[0]
+    return shape
+
+
+def _trainer_variable(index: int, name: str, tensor: torch.Tensor, block: tuple[int, int] | None):
+    shape = _full_shape(tensor, block)
+    if block is None:
+        sharding = {"mesh_shape": [1] * len(shape), "sharding_spec": [""] * len(shape)}
+    else:
+        count, block_index = block
+        sharding = {
+            "mesh_shape": [count] + [1] * (len(shape) - 1),
+            "sharding_spec": ["fsdp"] + [""] * (len(shape) - 1),
+            "global_shard_indices": [block_index],
+        }
+    from tpu_sync.rpc import raiden_service_pb2
+
+    return raiden_service_pb2.VariableMetadataProto(
+        name=name,
+        shape=shape,
+        layout=list(range(len(shape) - 1, -1, -1)),
+        item_size=tensor.element_size(),
+        layer_idx=index,
+        **sharding,
+    )
+
+
+def _wait_for_registration(controller, units: list, *, timeout_s: float = 120.0) -> None:
+    deadline = time.perf_counter() + timeout_s
+    while True:
+        registered = controller.get_registered_units()
+        missing = [unit for unit in units if unit not in registered]
+        if not missing:
+            return
+        if time.perf_counter() > deadline:
+            raise TimeoutError(f"[tpu-sync] units never registered with controller: {missing}")
+        time.sleep(0.1)
+
+
+def _pick_data_endpoint(ws, fallback_ip: str, rank: int) -> str:
+    try:
+        eps = ws.get_local_endpoints()
+        endpoints = [ep["endpoint"] for ep in eps if ep.get("endpoint")]
+        if endpoints:
+            return endpoints[rank % len(endpoints)]
+    except Exception:
+        pass
+    return f"{fallback_ip}:{ws.local_port}"
+
+
+def _new_weight_synchronizer(tensors: list[list[torch.Tensor]], *, parallelism: int, bind_ip: str):
+    from tpu_sync.api.torch.weight_synchronizer import WeightSynchronizer
+
+    return WeightSynchronizer(
+        tensors,
+        local_port=0,
+        parallelism=parallelism,
+        listener_port=0,
+        bind_ip=bind_ip,
+        unsafe_skip_buffer_lock=True,
+        auto_h2d=False,
+    )
+
+
+def _controller_module():
+    from tpu_sync.rpc import raiden_controller
+
+    return raiden_controller
+
+
+def _unit_id(job_name: str, rank: int):
+    from tpu_sync.api.common import RaidenId
+
+    return RaidenId(job_name=job_name, job_replica_id=str(rank), data_name="weights")
+
+
+def _engine_job_name(cell_id: str) -> str:
+    return f"engine-{cell_id}"
+
+
+def _local_ip() -> str:
+    try:
+        if ray.is_initialized():
+            ip = ray.util.get_node_ip_address()
+            if ip:
+                return ip
+    except Exception:
+        pass
+    return os.environ.get("POD_IP") or socket.gethostbyname(socket.gethostname())

@@ -263,7 +263,7 @@ class RolloutRelatedConfig(BaseConfig):
         str,
         Arg(
             type_parser=None,
-            choices=["broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"],
+            choices=["broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "tpu-sync"],
             help=(
                 "The method to transfer weights to remote rollout engines during update weight. "
                 "'disk-delta' diffs each sync against a CPU snapshot of the previous one and publishes "
@@ -272,6 +272,8 @@ class RolloutRelatedConfig(BaseConfig):
                 "'ici' sends each bucket device to device over the ICI links of a TPU slice the trainer "
                 "shares with its engines (MILES_TPU_SHARED_SLICE on the trainer, SGLANG_TPU_SHARED_SLICE "
                 "on the engine). "
+                "'tpu-sync' transfers local FSDP/EP shards over DCN via google/tpu-sync (Raiden) to "
+                "independent multi-slice sglang-torchtpu engines through /plugin_weight_update. "
                 "'http-lora' is LoRA-only: rank 0 hands the adapter to each engine's LoRA load route over "
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "
                 "interconnect, or a host."
