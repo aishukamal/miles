@@ -141,8 +141,15 @@ MODEL_PRESETS: dict[str, ModelPreset] = {
         default_seq_len=16384,
         default_max_resp=4096,
         default_max_reqs=128,
-        # 96 GB v7x HBM budget under TP=2/EP=2 + online FP8 reload (#2431): ~17.2 GB FP8 weights +
-        # ~9.1 GB KV cache (0.32 -> ~950k tokens) + ~32.9 GB restored BF16 + ~35.4 GB transient staging.
+        # 94.74 GiB usable v7x HBM under TP=2/EP=2 + online FP8 reload (#2431):
+        #   - Generation steady state (0.32 * 94.74 = 30.32 GiB pool + ~4.0 GiB XLA executables):
+        #       17.19 GiB FP8 weights + 3.96 GiB Mamba/GDN state + 9.06 GiB KV (950k tok, >655k for 128x5120)
+        #   - Sync-time peak (~84.5 GiB, ~10.2 GiB / ~11% headroom):
+        #       begin_weight_update() replaces FP8 param.data in-place with restored BF16 (~32.9 GiB, freeing
+        #       the FP8 weight buffers) while tpu-sync holds 34.56 GiB (35,390 MiB) transient BF16 staging
+        #       (mostly the rank's 128 EP-sharded experts; released to 0 during generation via release_hbm=1).
+        # Raising mem_fraction_static starts fine and finishes step 0, then OOMs on the first weight sync
+        # (e.g. 0.50 adds +17.1 GiB KV -> ~101.6 GiB peak). Higher values like 0.65 apply to TP=4/EP=4 BF16.
         default_mem_fraction_static=0.32,
         default_routing_replay=True,
         is_gdn=True,
