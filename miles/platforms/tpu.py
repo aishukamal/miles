@@ -1,9 +1,27 @@
 """TPU v7x through torch_tpu."""
 
+import os
+
 import torch
 import torch_tpu  # noqa: F401  registers the tpu device with torch
 
 from miles.platforms import Platform
+
+SLICEBUILDER_ADDRESSES_ENV = "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+
+
+def _strip_port(endpoint: str) -> str:
+    endpoint = endpoint.strip()
+    if endpoint.startswith("[") and "]" in endpoint:
+        return endpoint[1 : endpoint.index("]")]
+    if ":" in endpoint:
+        return endpoint.rsplit(":", 1)[0]
+    return endpoint
+
+
+def _slicebuilder_hosts(raw: str) -> tuple[str, ...]:
+    hosts = [_strip_port(entry) for entry in raw.split(",") if entry.strip()]
+    return tuple(dict.fromkeys(h for h in hosts if h))
 
 
 class TpuPlatform(Platform):
@@ -49,3 +67,19 @@ class TpuPlatform(Platform):
         if tensor.device.type == "tpu" and torch.compiler.is_compiling():
             return torch.tpu.ops.optimization_barrier([tensor])[0]
         return tensor
+
+    def trainer_node_order(self, *, num_trainer_nodes: int) -> tuple[str, ...] | None:
+        """Derive multi-host TPU trainer rank order from TORCH_TPU_SLICEBUILDER_ADDRESSES."""
+        if num_trainer_nodes <= 1:
+            return None
+        raw = os.environ.get(SLICEBUILDER_ADDRESSES_ENV, "")
+        hosts = _slicebuilder_hosts(raw)
+        assert hosts, (
+            f"Multi-host TPU training ({num_trainer_nodes} trainer nodes) requires "
+            f"{SLICEBUILDER_ADDRESSES_ENV} to be set so Ray ranks match TPU slice topology order."
+        )
+        assert len(hosts) >= num_trainer_nodes, (
+            f"{SLICEBUILDER_ADDRESSES_ENV} lists {len(hosts)} distinct host(s) ({list(hosts)}), "
+            f"fewer than --actor-num-nodes {num_trainer_nodes}."
+        )
+        return hosts

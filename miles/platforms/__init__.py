@@ -67,6 +67,10 @@ class Platform:
         """Keep the compiler from fusing producer/consumer layouts across `tensor` where needed."""
         return tensor
 
+    def trainer_node_order(self, *, num_trainer_nodes: int) -> tuple[str, ...] | None:
+        """Explicit trainer host order when interconnect topology fixes rank placement; None sorts by IP."""
+        return None
+
 
 def _select_platform() -> Platform:
     device_type = os.environ.get("MILES_ACCELERATOR", "cuda")

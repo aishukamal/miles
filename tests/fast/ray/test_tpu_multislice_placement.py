@@ -1,25 +1,39 @@
-"""CPU unit tests for multi-host TPU placement ordering, discovery timeout, and launcher helpers."""
+"""CPU unit tests for multi-host TPU trainer node ordering and external engine discovery timeout."""
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import importlib
+import sys
+from types import ModuleType
+from typing import Any
 
 import pytest
-from scripts.tpu import run_multislice_tpu_sync as launcher
+import torch
+from tests.fast.ray.rollout.conftest import make_args
 
+from miles.platforms import Platform
 from miles.ray.placement_group import sort_key
-from miles.ray.rollout.external_engine_provider import DISCOVERY_TIMEOUT_SECONDS, _discovery_timeout_seconds
+from miles.ray.rollout import external_engine_provider as external_engine_provider_module
+from miles.ray.rollout.external_engine_provider import StaticInferenceEngineWorkerProvider
+from miles.utils.arguments import parse_args_and_get_parser
 
 
-def test_sort_key_respects_tpu_trainer_node_ips(monkeypatch) -> None:
-    # Default IP-numerical order puts 10.0.0.2 before 10.0.0.10.
-    monkeypatch.delenv("MILES_TPU_TRAINER_NODE_IPS", raising=False)
+def _load_tpu_platform_cls(monkeypatch: pytest.MonkeyPatch):
+    """Import TpuPlatform on CPU hosts without torch_tpu installed."""
+    if "torch_tpu" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "torch_tpu", ModuleType("torch_tpu"))
+    module = importlib.import_module("miles.platforms.tpu")
+    return module.TpuPlatform
+
+
+def test_sort_key_respects_explicit_host_order(monkeypatch: pytest.MonkeyPatch) -> None:
     items = [
         (0, "10.0.0.10", 0),
         (1, "10.0.0.2", 1),
         (2, "10.0.0.2", 0),
         (3, "10.0.0.5", 0),
     ]
+    # Default IP-numerical order puts 10.0.0.2 before 10.0.0.10.
     assert [x[1:] for x in sorted(items, key=sort_key)] == [
         ("10.0.0.2", 0),
         ("10.0.0.2", 1),
@@ -27,102 +41,109 @@ def test_sort_key_respects_tpu_trainer_node_ips(monkeypatch) -> None:
         ("10.0.0.10", 0),
     ]
 
-    # Explicit TPU slice topology ordering overrides lexicographical IP order.
-    monkeypatch.setenv("MILES_TPU_TRAINER_NODE_IPS", "10.0.0.10,10.0.0.5,10.0.0.2")
-    assert [x[1:] for x in sorted(items, key=sort_key)] == [
+    # Explicit slice host order overrides IP-numerical order.
+    host_order = ("10.0.0.10", "10.0.0.5", "10.0.0.2")
+    assert [x[1:] for x in sorted(items, key=lambda item: sort_key(item, host_order=host_order))] == [
         ("10.0.0.10", 0),
         ("10.0.0.5", 0),
         ("10.0.0.2", 0),
         ("10.0.0.2", 1),
     ]
-
-
-def test_sort_key_raises_on_unmatched_node_when_tpu_trainer_node_ips_set(monkeypatch) -> None:
-    # A stray NIC IP must fail loudly rather than falling back to IP-tuple sorting and shifting ranks.
-    monkeypatch.setenv("MILES_TPU_TRAINER_NODE_IPS", "10.0.0.10,10.0.0.5,10.0.0.2")
-    with pytest.raises(ValueError, match="not in MILES_TPU_TRAINER_NODE_IPS"):
-        sort_key((0, "10.0.0.99", 0))
 
     # Hostnames that resolve to a listed IP are accepted.
-    monkeypatch.setattr("miles.ray.placement_group.socket.gethostbyname", lambda host: "10.0.0.5")
-    assert sort_key((0, "tpu-worker-1", 3)) == ([1], 3)
+    monkeypatch.setattr("miles.ray.placement_group.socket.gethostbyname", lambda _host: "10.0.0.5")
+    assert sort_key((0, "tpu-worker-1", 3), host_order=host_order) == ([1], 3)
 
 
-def test_external_engine_discovery_timeout_env_override(monkeypatch) -> None:
-    monkeypatch.delenv("MILES_EXTERNAL_ENGINE_DISCOVERY_TIMEOUT_S", raising=False)
-    assert _discovery_timeout_seconds() == DISCOVERY_TIMEOUT_SECONDS == 600.0
-
-    monkeypatch.setenv("MILES_EXTERNAL_ENGINE_DISCOVERY_TIMEOUT_S", "1800")
-    assert _discovery_timeout_seconds() == 1800.0
+def test_sort_key_raises_on_unmatched_node_when_host_order_given() -> None:
+    host_order = ("10.0.0.10", "10.0.0.5", "10.0.0.2")
+    with pytest.raises(ValueError, match="not in trainer host order"):
+        sort_key((0, "10.0.0.99", 0), host_order=host_order)
 
 
-def test_engine_topology_matches_v7x_host_layout() -> None:
-    assert launcher._engine_topology(1) == "1,1,1,1"
-    assert launcher._engine_topology(2) == "1,1,1,2"
-    assert launcher._engine_topology(4) == "1,2,1,2"
-    assert launcher._engine_topology(8) == "2,2,1,2"
-    with pytest.raises(ValueError, match="Unsupported tp_size"):
-        launcher._engine_topology(3)
+def test_default_platform_returns_no_explicit_trainer_node_order() -> None:
+    assert Platform().trainer_node_order(num_trainer_nodes=1) is None
+    assert Platform().trainer_node_order(num_trainer_nodes=4) is None
 
 
-class _FakeStore:
-    def __init__(self, *, fail_check: bool = False) -> None:
-        self._data: dict[str, bytes] = {}
-        self._fail_check = fail_check
-        self.check_calls = 0
+def test_tpu_platform_derives_trainer_node_order_from_slicebuilder(monkeypatch: pytest.MonkeyPatch) -> None:
+    tpu_platform = _load_tpu_platform_cls(monkeypatch)()
 
-    def set(self, key: str, value: str) -> None:
-        self._data[key] = value.encode()
+    # Single-host runs need no host ordering even when TORCH_TPU_SLICEBUILDER_ADDRESSES is unset.
+    monkeypatch.delenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", raising=False)
+    assert tpu_platform.trainer_node_order(num_trainer_nodes=1) is None
+    assert tpu_platform.trainer_node_order(num_trainer_nodes=0) is None
 
-    def get(self, key: str) -> bytes:
-        return self._data[key]
+    # Multi-host runs assert TORCH_TPU_SLICEBUILDER_ADDRESSES is set.
+    with pytest.raises(AssertionError, match="TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+        tpu_platform.trainer_node_order(num_trainer_nodes=4)
 
-    def add(self, key: str, amount: int) -> int:
-        cur = int(self._data.get(key, b"0").decode()) + amount
-        self._data[key] = str(cur).encode()
-        return cur
+    # Deduplicates per-device ports while preserving first-seen slice topology order.
+    monkeypatch.setenv(
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        "10.0.0.10:8476,10.0.0.10:8477,10.0.0.5:8476,10.0.0.5:8477,[::1]:8476",
+    )
+    assert tpu_platform.trainer_node_order(num_trainer_nodes=3) == ("10.0.0.10", "10.0.0.5", "::1")
 
-    def check(self, keys: list[str]) -> bool:
-        self.check_calls += 1
-        if self._fail_check:
-            raise RuntimeError("store disconnected")
-        return all(k in self._data for k in keys)
-
-
-def test_resolve_admin_api_key_generates_random_and_shares_via_store(monkeypatch) -> None:
-    monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
-    store = _FakeStore()
-    master_key = launcher._resolve_admin_api_key(store, is_master=True)
-    assert len(master_key) >= 24
-    assert launcher._resolve_admin_api_key(store, is_master=False) == master_key
-
-    # Explicit mismatched env var on a non-master host is rejected.
-    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "wrong-key")
-    with pytest.raises(ValueError, match="does not match trainer host 0"):
-        launcher._resolve_admin_api_key(store, is_master=False)
+    # Fewer distinct hosts than trainer nodes fails loudly.
+    with pytest.raises(AssertionError, match="fewer than --actor-num-nodes 4"):
+        tpu_platform.trainer_node_order(num_trainer_nodes=4)
 
 
-def test_wait_health_fails_fast_when_sglang_exits() -> None:
-    dead_proc = SimpleNamespace(poll=lambda: 137, returncode=137)
-    with pytest.raises(RuntimeError, match="exited before becoming healthy"):
-        launcher._wait_health(30000, dead_proc, timeout_s=60.0, poll_interval_s=0.01)
+async def test_external_engine_discovery_timeout_launch_arg_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_timeouts: list[float] = []
+
+    async def _fetch(url: str, *, api_key: str | None, timeout_seconds: float) -> dict[str, Any]:
+        seen_timeouts.append(timeout_seconds)
+        return dict(internal_states=[dict(world_size=2)], disaggregation_mode="null", pp_size=1)
+
+    monkeypatch.setattr(external_engine_provider_module, "_fetch_server_info_with_retry", _fetch)
+    args = make_args(
+        rollout_external=True,
+        rollout_external_engine_addrs=["host1:8000"],
+        rollout_num_gpus=2,
+        rollout_num_gpus_per_engine=2,
+        rollout_external_engine_discovery_timeout=1800.0,
+    )
+    provider = StaticInferenceEngineWorkerProvider(args=args)
+    await provider.init()
+    assert seen_timeouts == [1800.0]
 
 
-def test_wait_for_training_done_handles_done_crash_and_store_loss() -> None:
-    alive_proc = SimpleNamespace(pid=123, poll=lambda: None, returncode=None)
-    store = _FakeStore()
-    store.set("training_done", "1")
-    launcher._wait_for_training_done(store, [alive_proc], poll_interval_s=0.0)
-    assert store.check_calls == 1
-    assert store.get("peers_done") == b"1"
+def test_external_engine_discovery_timeout_validated_at_startup(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers import Qwen3Config
 
-    # Child crash exits immediately without waiting on store timeout.
-    dead_proc = SimpleNamespace(pid=456, poll=lambda: 1, returncode=1)
-    with pytest.raises(RuntimeError, match="exited unexpectedly with rc=1"):
-        launcher._wait_for_training_done(_FakeStore(), [dead_proc], poll_interval_s=0.0)
-
-    # Repeated store disconnects abort cleanly so TPU hosts do not hang indefinitely.
-    broken_store = _FakeStore(fail_check=True)
-    with pytest.raises(RuntimeError, match="Lost connection to coordinator TCPStore"):
-        launcher._wait_for_training_done(broken_store, [alive_proc], poll_interval_s=0.0, max_store_errors=3)
-    assert broken_store.check_calls == 3
+    Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:29600")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--update-weight-transfer-mode",
+            "ici",
+            "--rollout-external-engine-discovery-timeout",
+            "0",
+            "--actor-num-gpus-per-node",
+            "4",
+            "--rollout-num-gpus",
+            "4",
+            "--rollout-num-gpus-per-engine",
+            "4",
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+        ],
+    )
+    with pytest.raises(AssertionError, match="--rollout-external-engine-discovery-timeout"):
+        parse_args_and_get_parser()

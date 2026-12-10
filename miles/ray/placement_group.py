@@ -1,8 +1,8 @@
 import asyncio
 import logging
-import os
 import socket
 from argparse import Namespace
+from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -12,6 +12,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from miles.backends.megatron_utils.megatron_config import TRAINER_CHECKPOINT_DIRNAME, MegatronTrainerConfig
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
+from miles.platforms import current_platform
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.rollout.rollout_executor import compute_rollout_checkpoint_dir
 from miles.ray.rollout.router_manager import resolve_router_addrs, wait_session_server_ready
@@ -67,24 +68,22 @@ class InfoActor:
         return ray.util.get_node_ip_address(), ray.get_gpu_ids()[0]
 
 
-def sort_key(x):
+def sort_key(x, *, host_order: Sequence[str] | None = None):
     index, node_identifier, gpu_id = x
-    # Optional explicit host ordering (e.g. multi-host TPU slice topology order).
-    topo_hosts = [h.strip() for h in os.environ.get("MILES_TPU_TRAINER_NODE_IPS", "").split(",") if h.strip()]
-    if topo_hosts:
-        if node_identifier in topo_hosts:
-            return ([topo_hosts.index(node_identifier)], int(gpu_id))
+    if host_order:
+        if node_identifier in host_order:
+            return ([host_order.index(node_identifier)], int(gpu_id))
         try:
             resolved = socket.gethostbyname(node_identifier)
         except OSError as err:
             raise ValueError(
-                f"Node {node_identifier!r} is not in MILES_TPU_TRAINER_NODE_IPS={topo_hosts} "
+                f"Node {node_identifier!r} is not in trainer host order {list(host_order)} "
                 f"and failed hostname resolution"
             ) from err
-        if resolved in topo_hosts:
-            return ([topo_hosts.index(resolved)], int(gpu_id))
+        if resolved in host_order:
+            return ([host_order.index(resolved)], int(gpu_id))
         raise ValueError(
-            f"Node {node_identifier!r} (resolved={resolved!r}) is not in MILES_TPU_TRAINER_NODE_IPS={topo_hosts}"
+            f"Node {node_identifier!r} (resolved={resolved!r}) is not in trainer host order {list(host_order)}"
         )
     # Sort by node IP number and then by GPU ID
     try:
@@ -111,7 +110,7 @@ class PlacementGroupInfo(NamedTuple):
     pg_reordered_gpu_ids: list[int]
 
 
-def _create_placement_group(num_gpus) -> PlacementGroupInfo:
+def _create_placement_group(num_gpus, *, host_order: Sequence[str] | None = None) -> PlacementGroupInfo:
     """Create a placement group with the specified number of GPUs."""
     if num_gpus == 0:
         return None, [], []
@@ -137,7 +136,7 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
         ray.kill(actor)
 
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
-    sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
+    sorted_bundle_infos = sorted(bundle_infos, key=lambda x: sort_key(x, host_order=host_order))
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
     # Map from logical index -> physical GPU ID
     pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
@@ -180,9 +179,16 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
     """Create placement groups for actor and rollout engines."""
 
     num_gpus, rollout_offset = _get_placement_group_layout(args)
+    selector = DeployComponent(args.deploy_component)
+    num_trainer_nodes = (
+        args.actor_num_nodes if not args.debug_rollout_only and selector.selects(DeployComponent.TRAINER) else 0
+    )
+    host_order = current_platform.trainer_node_order(num_trainer_nodes=num_trainer_nodes)
 
     logger.info(f"Creating placement group with {num_gpus} GPUs...")
-    pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus)
+    pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(
+        num_gpus, host_order=host_order
+    )
 
     rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
     rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
