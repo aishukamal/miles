@@ -9,6 +9,7 @@ install / verify_parity).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -67,11 +68,11 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
 
     def __init__(self, args) -> None:
         super().__init__(args)
-        self._parallelism = int(os.environ.get("MILES_TPU_SYNC_PARALLELISM", "8"))
-        self._group_size = int(os.environ.get("MILES_TPU_SYNC_GROUP_SIZE", "16"))
-        self._registration_timeout_s = float(os.environ.get("MILES_TPU_SYNC_REG_TIMEOUT_S", "120.0"))
-        self._release_staging_hbm = os.environ.get("MILES_TPU_SYNC_RELEASE_HBM", "1") != "0"
-        self._check_parity = os.environ.get("MILES_TPU_SYNC_CHECK_PARITY", "0") == "1"
+        self._parallelism = args.tpu_sync_parallelism
+        self._group_size = args.tpu_sync_group_size
+        self._registration_timeout_s = args.tpu_sync_registration_timeout
+        self._release_staging_hbm = args.tpu_sync_release_staging_hbm
+        self._check_parity = bool(args.check_weight_update_equal)
 
         self._synchronizer = None
         self._signature: list[tuple] | None = None
@@ -107,28 +108,31 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         _sync_accelerator()
         t_iter = time.perf_counter()
 
+        weight_shapes, weight_dtypes = _gather_and_validate_manifest(local_weights)
+
         self._ensure_controller()
         with fail_on_every_rank("[tpu-sync] bind weights"):
             self._bind(local_weights)
-        # Ensure every trainer rank has finished bind_weights() before rank 0 triggers start_transfer().
-        dist.barrier(group=get_gloo_group())
-        t_bind = time.perf_counter()
+        try:
+            # Ensure every trainer rank has finished bind_weights() before rank 0 triggers start_transfer().
+            dist.barrier(group=get_gloo_group())
+            t_bind = time.perf_counter()
 
-        self._sync_counter += 1
-        sync_uuid = self._sync_counter
-        transfer_timings: dict[str, float] = {}
-        with fail_on_every_rank("[tpu-sync] transfer"):
-            if dist.get_rank() == 0:
-                transfer_timings = self._push(
-                    weight_shapes=_full_shapes(local_weights),
-                    weight_dtypes=_wire_dtypes(local_weights),
-                    sync_uuid=sync_uuid,
-                )
-        dist.barrier(group=get_gloo_group())
-        t_push = time.perf_counter()
-
-        # Release trainer HBM holds immediately after the transfer completes.
-        self._synchronizer.unbind_weights()
+            self._sync_counter += 1
+            sync_uuid = self._sync_counter
+            transfer_timings: dict[str, float] = {}
+            with fail_on_every_rank("[tpu-sync] transfer"):
+                if dist.get_rank() == 0:
+                    transfer_timings = self._push(
+                        weight_shapes=weight_shapes,
+                        weight_dtypes=weight_dtypes,
+                        sync_uuid=sync_uuid,
+                    )
+            dist.barrier(group=get_gloo_group())
+            t_push = time.perf_counter()
+        finally:
+            # Release trainer HBM holds immediately after the transfer completes (or fails).
+            self._synchronizer.unbind_weights()
         t_end = time.perf_counter()
 
         if dist.get_rank() == 0:
@@ -217,6 +221,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                     weight_dtypes=weight_dtypes,
                     parallelism=self._parallelism,
                     release_staging_hbm=self._release_staging_hbm,
+                    transfer_timeout_s=self.args.update_weight_engine_request_timeout,
                 ),
                 flush_cache=False,
             )
@@ -255,7 +260,18 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             uuid=sync_uuid,
             req_id=f"miles-{sync_uuid}-{time.time_ns()}",
         )
-        async_utils.run(transfer.wait())
+        try:
+            async_utils.run(asyncio.wait_for(transfer.wait(), timeout=self.args.update_weight_engine_request_timeout))
+        except TimeoutError:
+            err = TimeoutError(
+                f"[tpu-sync] transfer sync#{sync_uuid} timed out after "
+                f"{self.args.update_weight_engine_request_timeout}s"
+            )
+            for updater in updaters:
+                if not updater.is_errored:
+                    updater.mark_errored(err)
+            timings["tpu_sync/d2h_net_s"] = time.perf_counter() - t_xfer0
+            return timings
         timings["tpu_sync/d2h_net_s"] = time.perf_counter() - t_xfer0
 
         check_this_sync = self._check_parity and sync_uuid in (1, 2)
@@ -263,19 +279,28 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         updaters = _call_engines(
             updaters,
             "tpu_sync.install",
-            lambda updater: {"sync_uuid": sync_uuid, "snapshot_parity": check_this_sync},
+            lambda updater: {
+                "sync_uuid": sync_uuid,
+                "snapshot_parity": check_this_sync,
+                "timeout_s": self.args.update_weight_engine_request_timeout,
+            },
             flush_cache=False,
         )
         timings["tpu_sync/engine_install_s"] = time.perf_counter() - t_inst0
 
         t_par0 = time.perf_counter()
         if check_this_sync:
+            # Under --check-weight-update-equal, ServerCell already ran check_weights(action="reset_tensors")
+            # before Sync #1 and train.py runs check_weights(action="compare") after Sync #1. Running
+            # verify_parity with expect_equal=False checks 0 unwritten FP8 NaN sentinels and caches Sync #1's
+            # post-load snapshot without falsely comparing against the scrambled pre-sync weights, then Sync #2
+            # checks expect_changed=True.
             _call_engines(
                 updaters,
                 "tpu_sync.verify_parity",
                 lambda updater: {
                     "sync_uuid": sync_uuid,
-                    "expect_equal": sync_uuid == 1,
+                    "expect_equal": False,
                     "expect_changed": sync_uuid == 2,
                 },
                 flush_cache=False,
@@ -308,6 +333,36 @@ def _call_engines(updaters, handler: str, payload_of, *, flush_cache: bool) -> l
     if not alive:
         raise RuntimeError(f"[tpu-sync] {handler} failed on all rollout engines")
     return alive
+
+
+def _gather_and_validate_manifest(
+    local_weights: list[_LocalWeight],
+) -> tuple[dict[str, list[int]], dict[str, str]]:
+    """Gather the ordered HF manifest from every rank and require an exact match across ranks."""
+    local_manifest = [
+        (name, _full_shape(t, block), str(t.dtype).removeprefix("torch.")) for name, t, block in local_weights
+    ]
+    world = dist.get_world_size()
+    manifests: list[list[tuple[str, list[int], str]] | None] = [None] * world
+    dist.all_gather_object(manifests, local_manifest, group=get_gloo_group())
+    ref = manifests[0]
+    assert ref is not None
+    for peer_rank, peer_manifest in enumerate(manifests[1:], start=1):
+        if peer_manifest != ref:
+            ref_names = {entry[0] for entry in ref}
+            peer_names = {entry[0] for entry in peer_manifest} if peer_manifest is not None else set()
+            only_ref = sorted(ref_names - peer_names)[:5]
+            only_peer = sorted(peer_names - ref_names)[:5]
+            raise ValueError(
+                f"[tpu-sync] weight manifest mismatch between rank 0 and rank {peer_rank} "
+                f"(rank0_count={len(ref)}, rank{peer_rank}_count={len(peer_manifest or ())}, "
+                f"only_on_rank0={only_ref}, only_on_rank{peer_rank}={only_peer}). "
+                "Per-rank split MoE experts are not yet supported by tpu-sync; every trainer rank must emit "
+                "the same ordered HF weight manifest."
+            )
+    weight_shapes = {name: shape for name, shape, _ in ref}
+    weight_dtypes = {name: dtype for name, _, dtype in ref}
+    return weight_shapes, weight_dtypes
 
 
 def _full_shapes(local_weights: list[_LocalWeight]) -> dict[str, list[int]]:

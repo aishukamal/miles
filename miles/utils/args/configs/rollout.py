@@ -393,6 +393,28 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = "mooncake"
+    tpu_sync_parallelism: A[
+        int,
+        Arg(help="Per-rank worker parallelism for tpu-sync DCN weight transfer."),
+    ] = 8
+    tpu_sync_group_size: A[
+        int,
+        Arg(help="Tree broadcast group size for tpu-sync DCN weight transfer."),
+    ] = 16
+    tpu_sync_registration_timeout: A[
+        float,
+        Arg(help="Seconds to wait for trainer and rollout units to register with the tpu-sync controller."),
+    ] = 120.0
+    tpu_sync_release_staging_hbm: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Unbind tpu-sync staging HBM buffers on rollout engines right after H2D so zero staging HBM stays "
+                "resident during generation."
+            ),
+        ),
+    ] = True
 
 
 class RolloutRelatedRolloutOnlyConfig(BaseConfig):

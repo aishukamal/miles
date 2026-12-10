@@ -460,6 +460,108 @@ def test_ici_sends_moe_experts_only_to_engines_as_large_as_the_trainer(
         parse_args_and_get_parser()
 
 
+@pytest.mark.parametrize(
+    "is_moe, model_name, accepted",
+    [
+        (False, "qwen3", True),
+        (True, "qwen3_5", True),
+        (True, "qwen3", False),
+        (True, "deepseek_v3", False),
+    ],
+)
+def test_tpu_sync_rejects_non_grouped_moe_models(tmp_path, monkeypatch, is_moe, model_name, accepted):
+    """tpu-sync requires every trainer rank to emit the same HF manifest; non-grouped MoE splits experts per rank."""
+    from transformers import Qwen3Config, Qwen3MoeConfig
+
+    cfg = Qwen3MoeConfig(num_hidden_layers=1, num_experts=8) if is_moe else Qwen3Config(num_hidden_layers=1)
+    cfg.save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--titan-model-name",
+            model_name,
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--update-weight-transfer-mode",
+            "tpu-sync",
+            "--actor-num-gpus-per-node",
+            "4",
+            "--rollout-num-gpus",
+            "4",
+            "--rollout-num-gpus-per-engine",
+            "4",
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+        ],
+    )
+    if accepted:
+        args, _ = parse_args_and_get_parser()
+        assert args.tpu_sync_parallelism == 8
+        assert args.tpu_sync_group_size == 16
+        assert args.tpu_sync_registration_timeout == 120.0
+        assert args.tpu_sync_release_staging_hbm is True
+        return
+    with pytest.raises(AssertionError, match="grouped HF expert tensors"):
+        parse_args_and_get_parser()
+
+
+@pytest.mark.parametrize(
+    "bad_flag, bad_value",
+    [
+        ("--tpu-sync-parallelism", "0"),
+        ("--tpu-sync-group-size", "-1"),
+        ("--tpu-sync-registration-timeout", "0"),
+    ],
+)
+def test_tpu_sync_launch_args_reject_non_positive_values(tmp_path, monkeypatch, bad_flag, bad_value):
+    from transformers import Qwen3Config
+
+    Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--update-weight-transfer-mode",
+            "tpu-sync",
+            bad_flag,
+            bad_value,
+            "--actor-num-gpus-per-node",
+            "4",
+            "--rollout-num-gpus",
+            "4",
+            "--rollout-num-gpus-per-engine",
+            "4",
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+        ],
+    )
+    with pytest.raises(AssertionError, match=bad_flag):
+        parse_args_and_get_parser()
+
+
 def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
     """torchtitan runs in the default raw mode; megatron's native adapter spec must not vet its targets."""
     hf_config = SimpleNamespace(model_type="qwen3", to_dict=lambda: {"model_type": "qwen3"})

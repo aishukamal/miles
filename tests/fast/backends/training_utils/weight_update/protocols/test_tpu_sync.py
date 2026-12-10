@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from argparse import Namespace
 from types import SimpleNamespace
@@ -90,8 +91,24 @@ class _FakeIterator:
         return iter(self._weights)
 
 
+def _tpu_sync_args(**overrides) -> Namespace:
+    defaults = dict(
+        update_weight_transfer_mode="tpu-sync",
+        colocate=False,
+        update_weight_engine_request_timeout=30.0,
+        ft_components=(),
+        tpu_sync_parallelism=8,
+        tpu_sync_group_size=16,
+        tpu_sync_registration_timeout=120.0,
+        tpu_sync_release_staging_hbm=True,
+        check_weight_update_equal=False,
+    )
+    defaults.update(overrides)
+    return Namespace(**defaults)
+
+
 def test_factory_dispatches_tpu_sync() -> None:
-    args = Namespace(update_weight_transfer_mode="tpu-sync", colocate=False)
+    args = _tpu_sync_args()
     protocol = get_weight_transfer_protocol(args)
     assert isinstance(protocol, UpdateWeightTpuSync)
     assert protocol.streams_buckets is False
@@ -117,10 +134,14 @@ def test_full_shape_and_wire_dtypes_preserve_mixed_dtypes() -> None:
     }
 
 
-def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm_and_parity(monkeypatch) -> None:
-    monkeypatch.setenv("MILES_TPU_SYNC_RELEASE_HBM", "1")
-    monkeypatch.setenv("MILES_TPU_SYNC_CHECK_PARITY", "1")
-    protocol = UpdateWeightTpuSync(Namespace(update_weight_engine_request_timeout=30, ft_components=()))
+def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm_and_parity() -> None:
+    protocol = UpdateWeightTpuSync(
+        _tpu_sync_args(
+            tpu_sync_release_staging_hbm=True,
+            check_weight_update_equal=True,
+            update_weight_engine_request_timeout=45.0,
+        )
+    )
 
     created_controllers: list[_FakeController] = []
     created_ws: list[_FakeSynchronizer] = []
@@ -189,14 +210,16 @@ def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm_and_parity(monkeypa
         patch("torch.distributed.all_gather_object", side_effect=lambda out, obj, group=None: out.__setitem__(0, obj)),
         patch("torch.distributed.broadcast_object_list"),
     ):
-        # Sync #1: init_receiver -> start_transfer -> install -> verify_parity(expect_equal=True) -> unbind.
+        # Sync #1: init_receiver -> start_transfer -> install -> verify_parity(expect_equal=False) -> unbind.
         protocol.transfer(iterator)
         assert [h for h, _ in engine.calls] == [
             "tpu_sync.init_receiver",
             "tpu_sync.install",
             "tpu_sync.verify_parity",
         ]
-        assert engine.calls[2][1]["expect_equal"] is True
+        assert engine.calls[0][1]["transfer_timeout_s"] == 45.0
+        assert engine.calls[1][1]["timeout_s"] == 45.0
+        assert engine.calls[2][1]["expect_equal"] is False
         assert engine.calls[2][1]["expect_changed"] is False
         assert created_ws[0].events == ["unbind"]
 
@@ -208,6 +231,7 @@ def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm_and_parity(monkeypa
             "tpu_sync.install",
             "tpu_sync.verify_parity",
         ]
+        assert engine.calls[1][1]["timeout_s"] == 45.0
         assert engine.calls[2][1]["expect_equal"] is False
         assert engine.calls[2][1]["expect_changed"] is True
         assert created_ws[0].events == ["unbind", "bind", "unbind"]
@@ -256,9 +280,7 @@ def _patch_protocol_runtime(ctrl: _FakeController, created_ws: list[_FakeSynchro
     )
 
 
-def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units(monkeypatch) -> None:
-    monkeypatch.setenv("MILES_TPU_SYNC_RELEASE_HBM", "1")
-    monkeypatch.setenv("MILES_TPU_SYNC_CHECK_PARITY", "0")
+def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units() -> None:
     ctrl = _FakeController()
     eng0 = _FakeEngine(ctrl)
     eng1 = _FakeEngine(ctrl)
@@ -277,9 +299,7 @@ def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units(monkey
     _wrap(eng0, 0)
     _wrap(eng1, 1)
 
-    protocol = UpdateWeightTpuSync(
-        Namespace(update_weight_engine_request_timeout=30, ft_components=("weight_update",))
-    )
+    protocol = UpdateWeightTpuSync(_tpu_sync_args(ft_components=("weight_update",)))
     protocol.connect(
         rollout_engines=[eng0, eng1],
         engine_gpu_counts=[4, 4],
@@ -317,9 +337,7 @@ def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units(monkey
             protocol.transfer(iterator)
 
 
-def test_fail_fast_raises_on_single_engine_rejection_without_ft(monkeypatch) -> None:
-    monkeypatch.setenv("MILES_TPU_SYNC_RELEASE_HBM", "1")
-    monkeypatch.setenv("MILES_TPU_SYNC_CHECK_PARITY", "0")
+def test_fail_fast_raises_on_single_engine_rejection_without_ft() -> None:
     ctrl = _FakeController()
     eng0 = _FakeEngine(ctrl)
     eng1 = _FakeEngine(ctrl)
@@ -329,7 +347,7 @@ def test_fail_fast_raises_on_single_engine_rejection_without_ft(monkeypatch) -> 
 
     eng1.plugin_weight_update = _reject
 
-    protocol = UpdateWeightTpuSync(Namespace(update_weight_engine_request_timeout=30, ft_components=()))
+    protocol = UpdateWeightTpuSync(_tpu_sync_args())
     protocol.connect(
         rollout_engines=[eng0, eng1],
         engine_gpu_counts=[4, 4],
@@ -347,3 +365,83 @@ def test_fail_fast_raises_on_single_engine_rejection_without_ft(monkeypatch) -> 
             stack.enter_context(ctx)
         with pytest.raises(RuntimeError, match="rejected by cell cell-1"):
             protocol.transfer(iterator)
+
+
+def test_cross_rank_manifest_mismatch_raises_before_bind() -> None:
+    """Split-expert MoE adapters emit different weight names per rank and must fail fast."""
+    ctrl = _FakeController()
+    eng = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(_tpu_sync_args())
+    protocol.connect(
+        rollout_engines=[eng],
+        engine_gpu_counts=[4],
+        engine_gpu_offsets=[0],
+        engine_cell_ids=["cell-0"],
+        parallel_state=None,
+        placement=None,
+        selector="all",
+    )
+    rank0_weights = [
+        ("model.layers.0.mlp.experts.0.gate_proj.weight", torch.ones(4, 8, dtype=torch.bfloat16), None),
+    ]
+    rank1_manifest = [
+        ("model.layers.0.mlp.experts.1.gate_proj.weight", [4, 8], "bfloat16"),
+    ]
+    created_ws: list[_FakeSynchronizer] = []
+
+    def _fake_all_gather(out, obj, group=None):
+        out[0] = obj
+        out[1] = rank1_manifest
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+        stack.enter_context(patch("torch.distributed.get_world_size", return_value=2))
+        stack.enter_context(patch("torch.distributed.all_gather_object", side_effect=_fake_all_gather))
+        with pytest.raises(ValueError, match="weight manifest mismatch between rank 0 and rank 1"):
+            protocol.transfer(_FakeIterator(rank0_weights))
+    assert created_ws == []
+    assert eng.calls == []
+
+
+@pytest.mark.parametrize("enable_ft", [False, True])
+def test_transfer_wait_timeout_marks_cells_errored_or_raises(enable_ft: bool) -> None:
+    class _HangingTransfer:
+        async def wait(self) -> None:
+            await asyncio.sleep(5.0)
+
+    class _HangingController(_FakeController):
+        def start_transfer(self, **kwargs):
+            self.transfers.append(kwargs)
+            return _HangingTransfer()
+
+    ctrl = _HangingController()
+    eng0 = _FakeEngine(ctrl)
+    eng1 = _FakeEngine(ctrl)
+    ft = ("weight_update",) if enable_ft else ()
+    protocol = UpdateWeightTpuSync(_tpu_sync_args(update_weight_engine_request_timeout=0.05, ft_components=ft))
+    protocol.connect(
+        rollout_engines=[eng0, eng1],
+        engine_gpu_counts=[4, 4],
+        engine_gpu_offsets=[0, 4],
+        engine_cell_ids=["cell-0", "cell-1"],
+        parallel_state=None,
+        placement=None,
+        selector="all",
+    )
+    iterator = _FakeIterator([("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16), (2, 0))])
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+        if enable_ft:
+            protocol.transfer(iterator)
+            assert protocol.cell_updaters_of_cell_id["cell-0"].is_errored
+            assert protocol.cell_updaters_of_cell_id["cell-1"].is_errored
+            assert [h for h, _ in eng0.calls] == ["tpu_sync.init_receiver"]
+            assert [h for h, _ in eng1.calls] == ["tpu_sync.init_receiver"]
+        else:
+            with pytest.raises(TimeoutError, match="timed out after 0.05s"):
+                protocol.transfer(iterator)
+    assert created_ws[0].events == ["unbind"]
