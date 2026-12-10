@@ -1752,6 +1752,10 @@ def miles_validate_args(args):
     assert (
         args.tpu_sync_registration_timeout > 0
     ), f"--tpu-sync-registration-timeout must be positive, got {args.tpu_sync_registration_timeout!r}"
+    assert args.rollout_external_engine_discovery_timeout > 0, (
+        "--rollout-external-engine-discovery-timeout must be positive, "
+        f"got {args.rollout_external_engine_discovery_timeout!r}"
+    )
     if args.update_weight_transfer_mode == "p2p":
         assert not args.colocate, (
             "P2P weight transfer mode is not compatible with --colocate. "
