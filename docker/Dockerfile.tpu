@@ -70,6 +70,11 @@ RUN TORCH_TPU_PIN=$(python3 -c 'import importlib.metadata as m; print(m.version(
     pip install --extra-index-url https://download.pytorch.org/whl/cpu -c /opt/torch-constraints.txt \
         "torch==${TORCH_VERSION}" "torchvision==${TORCHVISION_VERSION}"
 
+# tpu-sync-torch for this torch_tpu (--update-weight-transfer-mode tpu-sync); the release's links torch 2.11's glue.
+# Interim build of google/tpu-sync@742977dc with RAIDEN_TORCH_ABIS=2.14.0 until google/tpu-sync#1737 ships.
+ARG TPU_SYNC_WHEEL_URL=https://github.com/syangx39/tpu-sync/releases/download/v0.1.2-torch214-dev20261209/tpu_sync_torch-0.1.2.dev20261209010000-cp312-cp312-manylinux_2_31_x86_64.whl
+RUN pip install --no-deps --force-reinstall "${TPU_SYNC_WHEEL_URL}"
+
 # ====================================== Install torchtitan ============================================
 
 # with miles' torch_tpu patch and its own dependencies (the constraints keep torch)
