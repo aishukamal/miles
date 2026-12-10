@@ -3,8 +3,7 @@
 Rank 0 hosts an in-process tpu-sync RaidenController; each trainer rank binds its
 local FSDP / EP dim-0 shards (zero full-model All-Gather), registers once, and
 rank 0 coordinates one resharded transfer to all connected SGLang-TorchTPU engines
-via /plugin_weight_update (tpu_sync.init_receiver / prepare_receive /
-install / verify_parity).
+via /plugin_weight_update (tpu_sync.init_receiver / prepare_receive / install).
 """
 
 from __future__ import annotations
@@ -72,7 +71,6 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._group_size = args.tpu_sync_group_size
         self._registration_timeout_s = args.tpu_sync_registration_timeout
         self._release_staging_hbm = args.tpu_sync_release_staging_hbm
-        self._check_parity = bool(args.check_weight_update_equal)
 
         self._synchronizer = None
         self._signature: list[tuple] | None = None
@@ -147,7 +145,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             )
             logger.info(
                 "[tpu-sync] sync#%d total=%.3fs (iter=%.3fs bind=%.3fs init=%.3fs prep=%.3fs "
-                "xfer=%.3fs install=%.3fs parity=%.3fs unbind=%.3fs)",
+                "xfer=%.3fs install=%.3fs unbind=%.3fs)",
                 sync_uuid,
                 total_s,
                 t_iter - t0,
@@ -156,7 +154,6 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 transfer_timings.get("tpu_sync/prepare_receive_s", 0.0),
                 transfer_timings.get("tpu_sync/d2h_net_s", 0.0),
                 transfer_timings.get("tpu_sync/engine_install_s", 0.0),
-                transfer_timings.get("tpu_sync/parity_check_s", 0.0),
                 t_end - t_push,
             )
 
@@ -274,38 +271,17 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             return timings
         timings["tpu_sync/d2h_net_s"] = time.perf_counter() - t_xfer0
 
-        check_this_sync = self._check_parity and sync_uuid in (1, 2)
         t_inst0 = time.perf_counter()
         updaters = _call_engines(
             updaters,
             "tpu_sync.install",
             lambda updater: {
                 "sync_uuid": sync_uuid,
-                "snapshot_parity": check_this_sync,
                 "timeout_s": self.args.update_weight_engine_request_timeout,
             },
             flush_cache=False,
         )
         timings["tpu_sync/engine_install_s"] = time.perf_counter() - t_inst0
-
-        t_par0 = time.perf_counter()
-        if check_this_sync:
-            # Under --check-weight-update-equal, ServerCell already ran check_weights(action="reset_tensors")
-            # before Sync #1 and train.py runs check_weights(action="compare") after Sync #1. Running
-            # verify_parity with expect_equal=False checks 0 unwritten FP8 NaN sentinels and caches Sync #1's
-            # post-load snapshot without falsely comparing against the scrambled pre-sync weights, then Sync #2
-            # checks expect_changed=True.
-            _call_engines(
-                updaters,
-                "tpu_sync.verify_parity",
-                lambda updater: {
-                    "sync_uuid": sync_uuid,
-                    "expect_equal": False,
-                    "expect_changed": sync_uuid == 2,
-                },
-                flush_cache=False,
-            )
-        timings["tpu_sync/parity_check_s"] = time.perf_counter() - t_par0
         return timings
 
 
@@ -363,14 +339,6 @@ def _gather_and_validate_manifest(
     weight_shapes = {name: shape for name, shape, _ in ref}
     weight_dtypes = {name: dtype for name, _, dtype in ref}
     return weight_shapes, weight_dtypes
-
-
-def _full_shapes(local_weights: list[_LocalWeight]) -> dict[str, list[int]]:
-    return {name: _full_shape(t, block) for name, t, block in local_weights}
-
-
-def _wire_dtypes(local_weights: list[_LocalWeight]) -> dict[str, str]:
-    return {name: str(t.dtype).removeprefix("torch.") for name, t, _ in local_weights}
 
 
 def _full_shape(tensor: torch.Tensor, block: tuple[int, int] | None) -> list[int]:

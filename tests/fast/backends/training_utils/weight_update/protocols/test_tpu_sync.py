@@ -16,8 +16,7 @@ from miles.backends.training_utils.weight_update.protocols import tpu_sync as pr
 from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
     UpdateWeightTpuSync,
     _full_shape,
-    _full_shapes,
-    _wire_dtypes,
+    _gather_and_validate_manifest,
 )
 
 
@@ -101,7 +100,6 @@ def _tpu_sync_args(**overrides) -> Namespace:
         tpu_sync_group_size=16,
         tpu_sync_registration_timeout=120.0,
         tpu_sync_release_staging_hbm=True,
-        check_weight_update_equal=False,
     )
     defaults.update(overrides)
     return Namespace(**defaults)
@@ -115,7 +113,7 @@ def test_factory_dispatches_tpu_sync() -> None:
     assert protocol.use_weight_update_session is True
 
 
-def test_full_shape_and_wire_dtypes_preserve_mixed_dtypes() -> None:
+def test_full_shape_and_manifest_preserve_mixed_dtypes() -> None:
     sharded = torch.empty(4, 16, dtype=torch.bfloat16)
     gdn_alog = torch.empty(16, dtype=torch.float32)
     weights = [
@@ -124,21 +122,26 @@ def test_full_shape_and_wire_dtypes_preserve_mixed_dtypes() -> None:
     ]
     assert _full_shape(sharded, (8, 3)) == [32, 16]
     assert _full_shape(gdn_alog, None) == [16]
-    assert _full_shapes(weights) == {
+    with (
+        patch.object(proto_mod, "get_gloo_group", return_value=None),
+        patch("torch.distributed.get_world_size", return_value=1),
+        patch("torch.distributed.all_gather_object", side_effect=lambda out, obj, group=None: out.__setitem__(0, obj)),
+    ):
+        shapes, dtypes = _gather_and_validate_manifest(weights)
+    assert shapes == {
         "model.layers.0.mlp.weight": [32, 16],
         "model.layers.0.linear_attn.A_log": [16],
     }
-    assert _wire_dtypes(weights) == {
+    assert dtypes == {
         "model.layers.0.mlp.weight": "bfloat16",
         "model.layers.0.linear_attn.A_log": "float32",
     }
 
 
-def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm_and_parity() -> None:
+def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm() -> None:
     protocol = UpdateWeightTpuSync(
         _tpu_sync_args(
             tpu_sync_release_staging_hbm=True,
-            check_weight_update_equal=True,
             update_weight_engine_request_timeout=45.0,
         )
     )
@@ -210,34 +213,28 @@ def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm_and_parity() -> Non
         patch("torch.distributed.all_gather_object", side_effect=lambda out, obj, group=None: out.__setitem__(0, obj)),
         patch("torch.distributed.broadcast_object_list"),
     ):
-        # Sync #1: init_receiver -> start_transfer -> install -> verify_parity(expect_equal=False) -> unbind.
+        # Sync #1: init_receiver -> start_transfer -> install -> unbind.
         protocol.transfer(iterator)
         assert [h for h, _ in engine.calls] == [
             "tpu_sync.init_receiver",
             "tpu_sync.install",
-            "tpu_sync.verify_parity",
         ]
         assert engine.calls[0][1]["transfer_timeout_s"] == 45.0
         assert engine.calls[1][1]["timeout_s"] == 45.0
-        assert engine.calls[2][1]["expect_equal"] is False
-        assert engine.calls[2][1]["expect_changed"] is False
         assert created_ws[0].events == ["unbind"]
 
         engine.calls.clear()
-        # Sync #2: prepare_receive -> start_transfer -> install -> verify_parity(expect_changed=True) -> unbind.
+        # Sync #2: prepare_receive -> start_transfer -> install -> unbind.
         protocol.transfer(iterator)
         assert [h for h, _ in engine.calls] == [
             "tpu_sync.prepare_receive",
             "tpu_sync.install",
-            "tpu_sync.verify_parity",
         ]
         assert engine.calls[1][1]["timeout_s"] == 45.0
-        assert engine.calls[2][1]["expect_equal"] is False
-        assert engine.calls[2][1]["expect_changed"] is True
         assert created_ws[0].events == ["unbind", "bind", "unbind"]
 
         engine.calls.clear()
-        # Sync #3: parity check skipped (zero overhead after Sync #2).
+        # Sync #3: same steady-state cycle.
         protocol.transfer(iterator)
         assert [h for h, _ in engine.calls] == [
             "tpu_sync.prepare_receive",
