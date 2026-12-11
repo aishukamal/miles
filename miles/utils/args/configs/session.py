@@ -107,11 +107,14 @@ class SessionConfig(BaseConfig):
         str | None,
         Arg(
             help=(
-                "v1 only. Import path of a factory fn(SessionServerConfig) -> backend that persists sessions "
-                "(see miles.rollout.session.persistence). The backend is told about every created, committed "
-                "and deleted session and rebuilds a session the server does not hold, so that a session server "
-                "that restarts continues its sessions. Its calls run on the session server's event loop. "
-                "Default: sessions live in memory only."
+                "v1 only. Import path of a factory fn(SessionServerConfig | None) -> backend that persists "
+                "sessions and their episodes (see miles.rollout.session.persistence). Each session server "
+                "builds one with its config and tells it about every created, committed and deleted session, "
+                "and asks it for a session the server does not hold, so that a session server that restarts "
+                "continues its sessions. The rollout process builds one with None, tells it about every "
+                "rollout and episode of the agentic generate function, and asks it for a finished result "
+                "before an episode starts, so that a run that restarts does not repeat episodes. "
+                "Default: sessions and results live in memory only."
             )
         ),
     ] = None

@@ -35,6 +35,7 @@ from miles.rollout.checkpoint_eval import CheckpointEvalFn, EvalSkip
 from miles.rollout.data_source import RolloutDataResumeMismatch
 from miles.rollout.fully_async_data_buffer import Group
 from miles.rollout.inference_rollout.compatibility import load_rollout_function
+from miles.rollout.session.persistence import load_rollout_persistence
 from miles.utils import object_store, observers
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.custom_view import ImmutableNamespace, compute_custom_function_config
@@ -427,6 +428,8 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                     weight_version=self._weight_versions_of_model_id.get(trainer_model_id),
                     trainer_model_id=trainer_model_id,
                 )
+                if (persistence := load_rollout_persistence(self.args.session_persistence_path)) is not None:
+                    await asyncio.to_thread(persistence.on_rollout_start, input)
                 data = await maybe_await(self.generate_rollout(input))
             else:
                 fn_args = _compute_rollout_function_config(self.args, self.args.rollout_function_path)

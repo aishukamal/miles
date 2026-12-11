@@ -29,6 +29,7 @@ Agent function contract:
 """
 
 import argparse
+import asyncio
 import functools
 import logging
 import time
@@ -44,6 +45,7 @@ from miles.rollout.agentic.sandbox_reporter import push_sandbox_reports
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTracer
 from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
+from miles.rollout.session.persistence import SessionPersistence, load_rollout_persistence
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.function_registry import load_function
 from miles.utils.output_store.dropped import record_dropped_samples
@@ -59,8 +61,13 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         "agentic_tool_call.generate requires session_server_instances. "
         "Pass --use-session-server to start the session server."
     )
-    use_v2 = input.args.use_session_server == "v2"
-    collect_spec_metrics = use_v2 and input.args.sglang.common_value("speculative_algorithm") is not None
+    # --session-persistence-path: the backend may already hold this sample's finished result
+    persistence = load_rollout_persistence(input.args.session_persistence_path)
+    if persistence is not None:
+        stored = await asyncio.to_thread(persistence.find_result, input)
+        if stored is not None:
+            logger.info(f"[sample={input.sample.index}] Using the persistence backend's result, no episode runs")
+            return GenerateFnOutput(samples=stored)
     tracer = await OpenAIEndpointTracer.create(
         input.args,
         evaluation=input.evaluation,
@@ -68,6 +75,17 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         extra_key=input.sample.kv_cache_namespace,
         priority=input.sample.request_priority,
     )
+    output = await _run_episode(input, tracer, persistence)
+    if persistence is not None:
+        await asyncio.to_thread(persistence.on_episode_end, tracer.session_id, input, output)
+    return output
+
+
+async def _run_episode(
+    input: GenerateFnInput, tracer: OpenAIEndpointTracer, persistence: SessionPersistence | None
+) -> GenerateFnOutput:
+    use_v2 = input.args.use_session_server == "v2"
+    collect_spec_metrics = use_v2 and input.args.sglang.common_value("speculative_algorithm") is not None
 
     # a mixed dataset may name its own agent and a lower length limit
     agent_function_path = input.sample.agent_function_path or input.args.custom_agent_function_path
@@ -93,6 +111,9 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     cancelled = False
     t_start = time.monotonic()
     try:
+        if persistence is not None:
+            # Inside the try: the session is collected and deleted whatever happens here.
+            await asyncio.to_thread(persistence.on_episode_start, tracer.session_id, input)
         logger.debug(f"{log_prefix} Starting agent function call")
         agent_metadata = await call_agent_function(
             custom_agent_function,

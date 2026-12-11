@@ -236,13 +236,19 @@ so samples fit training memory. It does not stop the agent: a harness that reads
 can end the episode there, and one that does not runs on past it. The agentic generator
 logs a warning once when the limit is set.
 
-### Keep sessions across a server restart
+### Keep sessions and results across a restart
 
 A session server holds its sessions in memory. When its process restarts, the
 agents that were talking to it get HTTP 404 on their next turn and their
-episodes are lost. `--session-persistence-path` (v1 only) names a factory,
-`fn(SessionServerConfig) -> backend`, of a backend that Miles tells about every
-change to a session and asks for a session the server does not hold:
+episodes are lost. The rollout process holds finished episodes in memory until
+they train, so a run that restarts generates them again.
+`--session-persistence-path` (v1 only) names a factory,
+`fn(SessionServerConfig | None) -> backend`, of a backend that Miles tells about
+every session and episode and asks for what a process no longer holds. It works
+with any agent function and either `--custom-agent-function-mode`, because the
+calls are made by the session server and by `agentic_tool_call.generate`.
+
+Each session server builds a backend with its config and calls:
 
 | Call | When |
 |---|---|
@@ -252,11 +258,34 @@ change to a session and asks for a session the server does not hold:
 | `on_delete(session_id, session)` | The session was deleted. |
 | `restore(session_id)` | A request names a session this server does not hold. Return the rebuilt `LinearTrajectory`, or `None` for the usual 404. |
 
-Miles ships no backend and does not restart a session server itself; where the
-data lives and what brings the process back are the deployment's choice. All
-calls except `before_collect` run on the session server's event loop, so a
-backend should keep them short. The contract is
-`miles.rollout.session.persistence.SessionPersistence`.
+The rollout process builds a backend with `None` and calls, each in a worker
+thread:
+
+| Call | When |
+|---|---|
+| `on_rollout_start(input)` | Before a training rollout is requested. `input` is the `RolloutFnTrainInput`: `rollout_id` and the served `weight_version`. |
+| `find_result(input)` | Before an episode's session is created. `input` is the `GenerateFnInput`. Return `None` to run the episode, or the samples of an earlier finished episode of `input.sample` to use them instead. |
+| `on_episode_start(session_id, input)` | The episode's session was created, before the agent is called. |
+| `on_episode_end(session_id, input, output)` | The episode is over. `output` is the `GenerateFnOutput`: the finished sample with its status and the agent's metadata, before any reward model runs. |
+
+`input.sample` identifies an episode by `index` and `group_index`. Both count up
+over the run and are saved with its checkpoint, so a restarted run draws the same
+samples under the same numbers. The step and the weight version come from
+`on_rollout_start`. Miles has no attempt counter.
+
+When `find_result` returns samples, no session is created and the agent is not
+called. Miles logs the reuse and handles the samples as generated ones: they get a
+reward if they carry none, and they count in the step's filters and metrics.
+Whether a stored result may be used again, for example only under the weight
+version it was generated with, is the backend's decision.
+
+Miles ships no backend and does not restart a process itself. Where the data
+lives and what brings a process back are the deployment's choice. The session
+server and the rollout process are separate processes, also on different pods
+under the Kubernetes backend, so the factory must be importable in both and both
+backends must reach the same data. The session server's calls except
+`before_collect` run on its event loop, so a backend should keep them short. The
+contract is `miles.rollout.session.persistence.SessionPersistence`.
 
 ### Pick your `--tito-model`
 

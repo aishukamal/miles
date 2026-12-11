@@ -39,10 +39,7 @@ from miles.rollout.session.anthropic_adapter import (
 from miles.rollout.session.anthropic_adapter import (
     _validate_anthropic_content_block as _validate_anthropic_content_block,
 )
-from miles.rollout.session.anthropic_adapter import (
-    _validate_anthropic_features,
-    anthropic_adapter_available,
-)
+from miles.rollout.session.anthropic_adapter import _validate_anthropic_features, anthropic_adapter_available
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.core import JSON_MEDIA_TYPE, SessionCore, _render_json
 from miles.rollout.session.errors import SessionError

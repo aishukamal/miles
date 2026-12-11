@@ -13,8 +13,10 @@ from miles.ray.rollout import rollout_executor as rollout_executor_module
 from miles.ray.rollout.output_snapshotter import _RolloutExecutorOutputSnapshotter
 from miles.ray.rollout.rollout_executor import RolloutExecutor
 from miles.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainInput
+from miles.rollout.session.persistence import load_rollout_persistence
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState, InferenceRuntimeMutState
 from miles.utils.dp_schedule import TrainParallelConfig
+from miles.utils.function_registry import function_registry
 from miles.utils.timer import Timer
 from miles.utils.weight_version import (
     assert_weight_version_is_published,
@@ -57,6 +59,7 @@ def _make_executor() -> RolloutExecutor:
         ci_inject_missing_prefetched_batch_bug=False,
         starts_inference_engines=True,
         inference_runtime_mut_state=InferenceRuntimeMutState(),
+        session_persistence_path=None,
     )
     executor._inference_controller_provider = FakeInferenceTopologyProvider(
         InferenceRuntimeImmutState(engine_count=2, gpu_count=2)
@@ -198,6 +201,26 @@ class TestPerPolicyKeying:
 
         [rollout_input] = received
         assert (rollout_input.weight_version, rollout_input.trainer_model_id) == (7, "b")
+
+    async def test_a_training_rollout_is_announced_to_the_persistence_backend(self, monkeypatch):
+        """The backend learns the step and the served weight version, which the samples do not carry."""
+        announced: list[RolloutFnTrainInput] = []
+        backend = SimpleNamespace(on_rollout_start=announced.append)
+        executor = _make_executor()
+        executor.args.session_persistence_path = "test.make_rollout_backend"
+        executor.set_weight_version(7)
+        executor.set_train_parallel_config(config=make_train_parallel_config(dp_size=4), trainer_model_id=None)
+        received = _record_generate_inputs(executor, monkeypatch)
+        _record_postprocess_configs(monkeypatch)
+        _record_logged_model_ids(monkeypatch)
+
+        load_rollout_persistence.cache_clear()
+        with function_registry.temporary("test.make_rollout_backend", lambda config: backend):
+            await executor.get(5)
+        load_rollout_persistence.cache_clear()
+
+        assert announced == received  # before the rollout function ran, with the input it got
+        assert (announced[0].rollout_id, announced[0].weight_version) == (5, 7)
 
     async def test_the_postprocess_step_uses_the_same_parallel_config_as_the_split(self, monkeypatch):
         """Postprocessing and splitting disagreeing on dp size would group samples one way and shard them another."""

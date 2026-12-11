@@ -248,6 +248,7 @@ def _serve_session(*, backend_url: str, hf_checkpoint: str, version: str) -> Ite
         session_verify_cycles=1,
         session_sample_picker_path=_PICKER_PATH,
         session_sample_postprocessor_path=_POSTPROCESSOR_PATH,
+        session_persistence_path=None,
     )
     config = make_session_server_config(
         host=args.session_server_ip,

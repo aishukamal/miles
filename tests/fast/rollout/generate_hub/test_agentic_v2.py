@@ -46,6 +46,7 @@ def _generate_input(
             "max_seq_len": None,
             "partial_rollout": False,
             "use_session_server": "v2",
+            "session_persistence_path": None,
             "sglang": make_sglang_config(speculative_algorithm=speculative_algorithm),
             **args_kwargs,
         }
